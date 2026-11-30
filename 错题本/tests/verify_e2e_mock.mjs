@@ -28,6 +28,10 @@ const PLUGIN = path.resolve(HERE, '../plugin/wrongbook')
 
 const { ImportService, ImportError } = await import(`${PLUGIN}/import-service.js`)
 const { isSafeRelativePath } = await import(`${PLUGIN}/archive-store.js`)
+// 事务支撑只有一份真源（tests/lib/strict-mock.mjs）。这个文件的内联 mock 与
+// strict-mock 共用同一份 BEGIN/COMMIT/ROLLBACK + documents/pages 语义 ——
+// 两份拷贝漂移时，「测试通过」只证明两份 mock 各自与自己的断言一致。
+const { createTransactionSupport } = await import('./lib/strict-mock.mjs')
 
 let pass = 0
 let fail = 0
@@ -279,13 +283,51 @@ function createMock({ seed = [], faults = {} } = {}) {
     return { rows: [{ ...row }], rowCount: 1, command: 'UPDATE' }
   }
 
+  // Option A（第 6 步）：登记要在同一事务里建 Document + Page。
+  // 这里把事务能力接上共享实现，documents/pages 由它维护。
+  const documents = new Map()
+  const pages = new Map()
+  /** 按 id 找行（rows 的键是 sha256hex，不是 id）。 */
+  const readCapture = (id) => [...rows.values()].find((row) => row.id === id)
+  const transactions = createTransactionSupport({
+    rows,
+    documents,
+    pages,
+    faults,
+    readCapture,
+    log,
+  })
+
   return {
     rows,
+    documents,
+    pages,
     log,
+    connect: transactions.connect,
+    /** 供测试断言「不漏 COMMIT / 不漏 release」。 */
+    get leakedTransactions() {
+      return transactions.leakedTransactions()
+    },
+    get openConnections() {
+      return transactions.openConnections()
+    },
     async query(sql, params = []) {
       const normalized = String(sql).replace(/\s+/g, ' ').trim()
       log.push({ sql: normalized, params })
 
+      // 按路径反查分类必须排在最前：这条 SQL 也含 `from app.subjects`，
+      // 先被「按 code 查字典」匹配就会拿目录名当 code，永远查不到。
+      if (/^select \(select id from app\.subjects/i.test(normalized)) {
+        const subject = SUBJECT_BY_DIR.get(params[0])
+        const term = TERM_BY_DIR.get(params[1])
+        return {
+          rows: [{
+            subject_id: subject === undefined ? null : subject.id,
+            term_id: term === undefined ? null : term.id,
+          }],
+          rowCount: 1,
+        }
+      }
       if (/from app\.subjects/i.test(normalized) && /where code = \$1/i.test(normalized)) {
         const row = SUBJECTS[params[0]]
         return row ? { rows: [{ ...row }], rowCount: 1 } : { rows: [], rowCount: 0 }
@@ -831,8 +873,10 @@ try {
     )
     check(
       'reserved 恢复只做一次预留尝试（冲突后转入恢复，不重复复制）',
-      mock.log.filter((entry) => /^insert/i.test(entry.sql)).length === 1,
-      `insert 次数=${mock.log.filter((entry) => /^insert/i.test(entry.sql)).length}`,
+      // 只数 captures 的预留：Option A 的建页还会多出 documents/pages 的
+      // INSERT，那些不是「复制尝试」，混进来会让断言失去意义。
+      mock.log.filter((entry) => /^insert into app\.captures/i.test(entry.sql)).length === 1,
+      `预留次数=${mock.log.filter((entry) => /^insert into app\.captures/i.test(entry.sql)).length}`,
     )
     check(
       'reserved 恢复后媒体信息已补齐（不是空记录）',
@@ -1023,17 +1067,42 @@ try {
   // 全局断言：实现从不写 page_id（替代原先「mock 里 page_id 恒 null」的恒真断言）
   // =========================================================================
   {
+    // Option A（第 6 步）**改变了这里的语义**：登记必须写 page_id，
+    // 否则 page_transforms 的 NOT NULL page_id + 复合外键永远无法满足，
+    // 那张照片就永远不能标准化。所以断言从「绝不写 page_id」翻转成
+    // 「写 page_id 只发生在登记那一条 UPDATE 上，且不是随意改挂」。
     const writes = allLogs.filter((entry) => /^(insert|update|delete)/i.test(entry.sql))
     const touchingPageId = writes.filter((entry) => /\bpage_id\b/i.test(entry.sql))
     check(
-      '所有写库语句都不触碰 page_id（归组是下一步的事）',
-      writes.length > 0 && touchingPageId.length === 0,
-      `写语句 ${writes.length} 条，涉及 page_id ${touchingPageId.length} 条`,
+      '写 page_id 的语句存在（Option A：登记时自动挂页）',
+      touchingPageId.length > 0,
+      `涉及 page_id ${touchingPageId.length} 条 / 写语句 ${writes.length} 条`,
+    )
+    check(
+      '写 page_id 的语句都带 page_id IS NULL 乐观条件（不静默改挂）',
+      touchingPageId
+        .filter((entry) => /^update/i.test(entry.sql))
+        .every((entry) => /page_id is null/i.test(entry.sql)),
+      JSON.stringify(touchingPageId.map((entry) => entry.sql.slice(0, 80))),
+    )
+    check(
+      '写 page_id 的语句都同时把状态推到 registered（原子登记）',
+      touchingPageId
+        .filter((entry) => /^update/i.test(entry.sql))
+        .every((entry) => /status = 'registered'/i.test(entry.sql)),
+      JSON.stringify(touchingPageId.map((entry) => entry.sql.slice(0, 80))),
+    )
+    check(
+      '没有 DELETE 语句（原件与记录都不删）',
+      writes.filter((entry) => /^delete/i.test(entry.sql)).length === 0,
+      JSON.stringify(writes.filter((entry) => /^delete/i.test(entry.sql)).map((entry) => entry.sql.slice(0, 60))),
     )
     check(
       '预留语句带 ON CONFLICT (sha256) DO NOTHING（并发唯一仲裁点）',
+      // 只检 captures 的预留语句：Option A 之后事务里还有 documents / pages
+      // 的 INSERT（它们没有 sha256，也不该有 ON CONFLICT）。
       writes
-        .filter((entry) => /^insert/i.test(entry.sql))
+        .filter((entry) => /^insert into app\.captures/i.test(entry.sql))
         .every((entry) => /on conflict \(sha256\) do nothing/i.test(entry.sql)),
     )
   }

@@ -8,7 +8,8 @@
 //  · upload_max_bytes / identify_timeout_ms 有默认值（用户已确认 32 MiB / 10s），
 //   允许覆盖但不会缺失。
 
-import { isAbsolute } from 'node:path'
+import { homedir } from 'node:os'
+import { isAbsolute, join } from 'node:path'
 import { z } from 'zod'
 
 // schema 会拼进 SQL 标识符位置（表名前缀）和连接参数的 search_path，所以必须收紧：
@@ -60,6 +61,65 @@ export const Config = z.object({
     .min(1, 'config.identify_timeout_ms 必须 ≥ 1')
     .max(600000, 'config.identify_timeout_ms 不应超过 10 分钟')
     .default(10000),
+
+  // ---- 第 6 步（标准化）：派生图根目录 / Python 解释器 / 输出规格 ----------
+  //
+  // processed_root 是**派生图**（标准化图、缩略图、临时目录）的根，
+  // 与 originals_root（手机原件归档）严格分开：DESIGN §6.2 要求派生数据落在
+  // WSL 项目目录，原件在 Windows 归档目录。两者混用会让「原件不可变」这条
+  // 约束失去物理边界。同样必须是绝对路径，理由与 originals_root 相同。
+  processed_root: z
+    .string()
+    .min(1, 'config.processed_root 必须是非空字符串')
+    .refine((value) => isAbsolute(value), 'config.processed_root 必须是绝对路径')
+    .default('/home/zch/work/monkey/错题本/data/processed'),
+  // Python 解释器：用户已确认统一用 ~/work/common/.venv（已装 cv2/numpy/scipy/PIL），
+  // 不新建 venv、不 pip install。路径必须是绝对路径（execFile 不经 shell，
+  // 相对路径会按 Host 进程 CWD 解析，跨进程不可复现）。
+  python_path: z
+    .string()
+    .min(1, 'config.python_path 必须是非空字符串')
+    .refine((value) => isAbsolute(value), 'config.python_path 必须是绝对路径')
+    .default(join(homedir(), 'work/common/.venv/bin/python')),
+  // 单任务超时（用户确认 60 秒）。CV 检测 + warp + 两张 JPEG 写入的最坏情况
+  // 在本机约 3 秒；60 秒是给慢盘/大图/冷启动留的余量，不是常规耗时。
+  standardize_timeout_ms: z
+    .number()
+    .int()
+    .min(1000, 'config.standardize_timeout_ms 必须 ≥ 1000')
+    .max(600000, 'config.standardize_timeout_ms 不应超过 10 分钟')
+    .default(60000),
+  // standardized 长边（用户确认 2560）。**只缩不放**：四边形算出的长边小于它
+  // 时保持原分辨率（DESIGN §12「最大边约束下的缩放」）。
+  standardized_max_edge: z
+    .number()
+    .int()
+    .min(320, 'config.standardized_max_edge 必须 ≥ 320')
+    .max(8192, 'config.standardized_max_edge 不应超过 8192')
+    .default(2560),
+  // thumbnail 长边（用户确认 640）
+  thumbnail_max_edge: z
+    .number()
+    .int()
+    .min(64, 'config.thumbnail_max_edge 必须 ≥ 64')
+    .max(2048, 'config.thumbnail_max_edge 不应超过 2048')
+    .default(640),
+  // JPEG 质量（用户确认 92）。低于 85 会让淡铅笔字与彩色批改糊掉
+  // （DESIGN §12.2：验收标准是「人能清楚阅读 pencil marks 和 teacher corrections」）。
+  jpeg_quality: z
+    .number()
+    .int()
+    .min(60, 'config.jpeg_quality 必须 ≥ 60')
+    .max(100, 'config.jpeg_quality 不应超过 100')
+    .default(92),
+  // Python 任务 stdout / stderr 的字节上限。结果 JSON 在本算法下约 8–20 KB，
+  // 2 MiB 足以容纳并仍能在异常时把内存占用钉死（execFile 的 maxBuffer）。
+  python_max_output_bytes: z
+    .number()
+    .int()
+    .min(65536, 'config.python_max_output_bytes 必须 ≥ 64 KiB')
+    .max(64 * 1024 * 1024, 'config.python_max_output_bytes 不应超过 64 MiB')
+    .default(2 * 1024 * 1024),
 })
 
 /**

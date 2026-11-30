@@ -103,6 +103,9 @@ const ERROR_TABLE = {
   IMAGE_PROBE_FAILED: { status: 422, retryable: false },
   DATABASE_UNAVAILABLE: { status: 503, retryable: true },
   CAPTURE_RECOVERY_REQUIRED: { status: 409, retryable: true },
+  // Option A（第 6 步）：登记时自动建页所需的科目/学期在字典里找不到。
+  // 原件与 Capture 都还在，属于「分类数据问题」，不是服务端故障。
+  CLASSIFICATION_UNRESOLVED: { status: 422, retryable: false },
   NOT_FOUND: { status: 404, retryable: false },
   // 批量入口自身的参数错误（不是某个文件的错误）。整批连一个文件都无法开始才用它；
   // 单个文件失败永远走 item 结果，不占这个错误码。
@@ -232,18 +235,22 @@ export class ImportService {
   }
 
   /**
-   * 查科目字典，拿 directory_name。
+   * 查科目字典，拿 directory_name 与 **id**。
    *
    * 只接受字典里 enabled 的科目：`enabled = false` 的科目等于「不再接收新归档」，
    * 与 UI 下拉框的来源保持一致。
    *
+   * 为什么把 id 一起带出来：Option A 的「登记时同事务建 Document」需要
+   * subject_id。在这里多取一列，比在事务里再从 original_path 反查字典少一次
+   * 查询，也避免「路径被改名后反查不到」这种只在建页时才暴露的失败。
+   *
    * @param {string} code subjects.code
-   * @returns {Promise<{code: string, directory_name: string}>} 字典行
+   * @returns {Promise<{id: string, code: string, directory_name: string}>} 字典行
    */
   async lookupSubject(code) {
     try {
       const result = await this.pool.query(
-        `select code, directory_name
+        `select id, code, directory_name
             from ${this.schema}.subjects
           where code = $1
             and enabled`,
@@ -259,15 +266,15 @@ export class ImportService {
   }
 
   /**
-   * 查学期字典，拿 directory_name。
+   * 查学期字典，拿 directory_name 与 **id**（理由同 lookupSubject）。
    *
    * @param {string} code terms.code
-   * @returns {Promise<{code: string, directory_name: string}>} 字典行
+   * @returns {Promise<{id: string, code: string, directory_name: string}>} 字典行
    */
   async lookupTerm(code) {
     try {
       const result = await this.pool.query(
-        `select code, directory_name
+        `select id, code, directory_name
             from ${this.schema}.terms
           where code = $1`,
         [code],
@@ -430,10 +437,18 @@ export class ImportService {
 
       // ---- 10/11. 推进状态机 ------------------------------------------
       await this.markCopied(inserted.id, probe, published.byteSize)
-      // 状态已前移：后续若 markRegistered 失败，last_error 必须按 copied 同状态写入，
+      // 状态已前移：后续若建页/登记失败，last_error 必须按 copied 同状态写入，
       // 否则会被状态机触发器当成回退而拒绝（只允许同状态 UPDATE）
       reservation.status = 'copied'
-      const capture = await this.markRegistered(inserted.id)
+      // Option A（第 6 步）：登记与「自动建 pending 页」必须在**同一个事务**里
+      // 完成 —— page_transforms 的 page_id NOT NULL + 复合外键要求 Capture 登记
+      // 时就已经有页，而「建了页但 capture 没挂上」的孤儿页也是不允许的。
+      // 用导入阶段已解析的 subject/term **id**，不再从路径反查。
+      const capture = await this.registerCapture({
+        captureId: inserted.id,
+        subjectId: subject.id,
+        termId: term.id,
+      })
 
       return { outcome: 'imported', capture: this.presentCapture(capture) }
     } catch (error) {
@@ -703,6 +718,18 @@ export class ImportService {
           '该文件已有登记记录，但归档原件缺失或内容不一致，需要先走恢复流程',
         )
       }
+      // registered 但 page_id 为空：只可能是 Option A 之前的历史数据。走到这里
+      // 说明「记录登记完了、却没挂页」，那张照片永远无法标准化（page_transforms
+      // 的 page_id 是 NOT NULL）。补挂一次是幂等的，重复请求返回同一个 Page；
+      // 但**不改 status**（触发器允许同状态更新，不过没有必要）。
+      if (existing.page_id === null) {
+        const classification = await this.lookupClassificationByPath(existing.original_path)
+        await this.registerCapture({
+          captureId: existing.id,
+          subjectId: classification.subjectId,
+          termId: classification.termId,
+        })
+      }
       // 用 fetchById 而不是复用 select * 的行：presentCapture 需要 join 出来的分类名
       return { outcome: 'duplicate', capture: this.presentCapture(await this.fetchById(existing.id)) }
     }
@@ -718,15 +745,59 @@ export class ImportService {
     }
 
     // 文件完整：走「恢复」路径。这里不再复制（文件已就位），只补状态推进。
+    //
+    // 恢复同样要走 registerCapture（建页 + 登记同一事务）：如果恢复只用
+    // 旧的 markRegistered，会写出「registered 但 page_id 为 NULL」的记录，
+    // 那正是 Option A 要消灭的状态；而且并发恢复时第二个请求会看到
+    // 「已 registered」而跳过建页，导致同一条记录永远补不上页。
     try {
       if (existing.status === 'reserved') {
         const probe = await this.probeByPaths(existing.original_path)
         await this.markCopied(existing.id, probe, intactSize)
       }
-      const capture = await this.markRegistered(existing.id)
+      const classification = await this.lookupClassificationByPath(existing.original_path)
+      const capture = await this.registerCapture({
+        captureId: existing.id,
+        subjectId: classification.subjectId,
+        termId: classification.termId,
+      })
       return { outcome: 'imported', capture: this.presentCapture(capture) }
     } catch (error) {
       throw this.normalizeError(error)
+    }
+  }
+
+  /**
+   * 从归档路径的前两段反查科目/学期 **id**（恢复路径用）。
+   *
+   * 只在恢复分支需要：正常导入走 lookupSubject/lookupTerm 已经拿到了 id。
+   * 恢复时手上只有数据库里的 original_path，所以按 directory_name 反查。
+   *
+   * subjects 加 enabled 条件：与 lookupSubject 同口径（停用即不再接收新归档）。
+   * terms 表没有 enabled 列（schema 已核实），所以学期这一支只能按名字匹配。
+   *
+   * @param {string} relativePath captures.original_path
+   * @returns {Promise<{subjectId: string, termId: string}>} 字典 id
+   */
+  async lookupClassificationByPath(relativePath) {
+    const segments = String(relativePath ?? '').split('/')
+    const subjectDirectory = segments[0] ?? ''
+    const termDirectory = segments[1] ?? ''
+    try {
+      const result = await this.pool.query(
+        `select (select id from ${this.schema}.subjects where directory_name = $1 and enabled) as subject_id,
+                (select id from ${this.schema}.terms    where directory_name = $2) as term_id`,
+        [subjectDirectory, termDirectory],
+      )
+      const row = result.rows[0] ?? {}
+      if (row.subject_id === null || row.subject_id === undefined || row.term_id === null || row.term_id === undefined) {
+        // 字典被改名、停用或删除后旧路径会落到这里。原件与 Capture 都还在，
+        // 所以用 422 让用户先修分类，而不是 500。
+        throw importError('CLASSIFICATION_UNRESOLVED', '无法从归档路径确定科目或学期，请先修正分类')
+      }
+      return { subjectId: row.subject_id, termId: row.term_id }
+    } catch (error) {
+      throw this.translateDatabaseError(error, '按路径反查分类')
     }
   }
 
@@ -815,32 +886,180 @@ export class ImportService {
   }
 
   /**
-   * 导入流程第 11 步的固定 SQL 形态：copied → registered。
+   * 导入流程第 11 步（Option A 版）：copied → registered **并在同一事务里
+   * 自动建立一个 pending Document + Page，把 Capture 挂上去**。
    *
-   * 同时把 last_error 清空：走到 registered 就意味着这次导入**完成**了。
-   * 不清空会留下一个真实可复现的脏现场 —— 并发时两个请求都会尝试
-   * copied → registered（一个从预留分支来、一个从恢复分支来），输的那个
-   * 会按当时的 copied 状态回写 last_error；赢的那个随后把状态推到
-   * registered，那条「状态已被其他导入流程推进」的旧错误就永远留在了
-   * 一条已完成的记录上。UI 与人工核对都会把它误读成「这条还没弄好」。
+   * 为什么必须是一个事务（第 6 步引入的硬约束，见 DESIGN §10.3 / §12）：
+   *   · `page_transforms.page_id` 是 NOT NULL，且 `(source_capture_id, page_id)`
+   *     复合外键指向 `captures(id, page_id)`。**page_id 为 NULL 的已登记
+   *     Capture 无法产生任何 transform** —— 也就是说，导入完不建页，
+   *     这张照片就永远不能标准化。
+   *   · 反过来，先建页再登记若中途失败，会留下一个没有任何 Capture 的
+   *     孤儿 Document/Page（页面上会显示一张空卡片，且删不掉——pages 的
+   *     外键全是 RESTRICT）。所以两步必须原子发生。
    *
-   * @param {string} id captures.id
+   * 事务内的顺序（与 page-service 的 createPage 保持同一锁序：**先 Capture
+   * 再 Page**，这样人工 attachCapture 与本方法并发时不会交叉死锁）：
+   *   1. `SELECT ... FOR UPDATE` 锁住 Capture，确认它仍是 copied 且无 page_id
+   *      （幂等：并发恢复的第二方会看到 registered + page_id 并直接返回）；
+   *   2. INSERT documents（用导入阶段已解析的 subject_id/term_id，不从路径反查）；
+   *   3. INSERT pages（status 显式 'pending'，本步不可能 organized）；
+   *   4. UPDATE captures SET status='registered', page_id=$page, last_error=NULL
+   *      `AND status='copied' AND page_id IS NULL`（乐观条件兜底）；
+   *   5. UPDATE pages SET preferred_capture_id=$capture
+   *      （单 Capture 的页立刻有封面；复合外键要求首选属于本页，上一步已满足）。
+   *
+   * 同一事务里的顺序很重要：第 4 步必须在第 5 步之前，否则
+   * `fk_pages_preferred_capture_id` 会因为「首选 Capture 还没挂到本页」而失败。
+   *
+   * 分类对不上（字典被改名/停用）时抛 CLASSIFICATION_UNRESOLVED(422)：
+   * 原件与 Capture 都还在，用户改分类后重试即可，不是数据损坏。
+   *
+   * 失败语义：整体回滚，Capture 维持 copied、已发布原件保留不动 ——
+   * 调用方的 `recordFailure` 会按 copied 同状态回写 last_error。
+   *
+   * @param {{captureId: string, subjectId: string, termId: string}} input 参数
    * @returns {Promise<any>} 已登记的 captures 行（含分类名）
    */
-  async markRegistered(id) {
-    try {
-      const updated = await this.pool.query(
-        `UPDATE ${this.schema}.captures
-            SET status = 'registered', last_error = NULL
-          WHERE id = $1 AND status = 'copied'`,
-        [id],
+  async registerCapture({ captureId, subjectId, termId }) {
+    // 字典 id 缺失是「科目/学期被停用或删除」的应用层表现。在建事务之前就拦：
+    // 事务里抛同样的错会多占一个连接与一次回滚。
+    if (typeof subjectId !== 'string' || subjectId === '' || typeof termId !== 'string' || termId === '') {
+      throw importError('CLASSIFICATION_UNRESOLVED', '无法确定科目或学期，请先修正分类')
+    }
+
+    await this.withTransaction(async (client) => {
+      // 1. 锁 Capture。幂等分支在这里收敛：另一方已经完成登记时直接返回，
+      //    不重复建页（否则恢复流程会给同一张照片挂上第二个 Page）。
+      const current = await client.query(
+        `select id, status, page_id
+           from ${this.schema}.captures
+          where id = $1
+          for update`,
+        [captureId],
+      )
+      if (current.rowCount === 0) {
+        throw importError('CAPTURE_RECOVERY_REQUIRED', '记录不存在，无法完成登记')
+      }
+      const row = current.rows[0]
+      if (row.page_id !== null) {
+        // 已经归过组（并发恢复的另一方赢了，或人工先归组了）：不要再建页
+        return
+      }
+      if (row.status !== 'copied' && row.status !== 'registered') {
+        // reserved 不该走到这里（调用方刚 markCopied 过）；别猜，明确报错
+        throw importError('CAPTURE_RECOVERY_REQUIRED', '该记录的状态与预期不符，无法完成登记')
+      }
+      // 旧版遗留的 registered + NULL 只补挂页（不改状态，触发器也不要求改）；
+      // 正常的 copied 则一次性把 status 与 page_id 一起写掉。
+      const targetStatus = row.status === 'registered' ? 'registered' : 'registered'
+      void targetStatus
+
+      // 2/3. 建 Document + pending Page（此时还**不**挂 Capture）
+      const pageId = await this.createPendingPage(client, subjectId, termId)
+
+      // 4. 一个 UPDATE 同时写 status 与 page_id。
+      //
+      // 为什么必须合成一条而不是「先挂 page_id、再改 status」：两次 UPDATE
+      // 之间一旦失败，会留下「page_id 有了但 status 还是 copied」的行，那正是
+      // 恢复流程要区分的中断态，会让同一张照片被重复恢复。合成一条之后，
+      // 要么两步都成立、要么都不成立。
+      //
+      // `and status in ('copied','registered') and page_id is null` 是乐观
+      // 并发条件：读到的行与写入时必须一致，否则 0 行 → 回滚（不留孤儿页）。
+      const updated = await client.query(
+        `update ${this.schema}.captures
+            set status = 'registered', page_id = $2, last_error = null
+          where id = $1
+            and status in ('copied', 'registered')
+            and page_id is null`,
+        [captureId, pageId],
       )
       if (updated.rowCount === 0) {
-        throw importError('CAPTURE_RECOVERY_REQUIRED', '该记录未能从 copied 推进到 registered，请刷新后重试')
+        // 回滚整个事务：宁可让导入报一次 409 重试，也绝不留下孤儿页
+        throw importError('CAPTURE_RECOVERY_REQUIRED', '登记时状态已被其他流程改变，请刷新后重试')
       }
-      return await this.fetchById(id)
+
+      // 5. 单 Capture 的页直接把这张设为首选：页面立刻有封面，用户不用多点一次。
+      // 必须在上一条 UPDATE 之后：复合外键要求首选 Capture 的 page_id 等于本页。
+      await client.query(
+        `update ${this.schema}.pages
+            set preferred_capture_id = $1
+          where id = $2`,
+        [captureId, pageId],
+      )
+    })
+
+    return await this.fetchById(captureId)
+  }
+
+  /**
+   * 在事务内建一个 pending Document + Page，返回新 Page 的 id。
+   *
+   * 只建页、**不**挂 Capture：挂载与状态推进由 registerCapture 用一条 UPDATE
+   * 原子完成（理由见那里的注释）。这样本方法在「先建页再失败」时不会留下
+   * 半挂状态，回滚也能干净地丢掉两行。
+   *
+   * 一个 Page 一个 Document：第一轮不追求复杂组装规则（DESIGN §8.1），
+   * 分类落在 Document 层，后续要合并成「一张试卷多页」只需改 document_id。
+   *
+   * @param {any} client 事务连接
+   * @param {string} subjectId subjects.id
+   * @param {string} termId terms.id
+   * @returns {Promise<string>} 新建 Page 的 id
+   */
+  async createPendingPage(client, subjectId, termId) {
+    const documentResult = await client.query(
+      `insert into ${this.schema}.documents (subject_id, term_id, source_type)
+       values ($1, $2, 'other')
+       returning id`,
+      [subjectId, termId],
+    )
+    const documentId = documentResult.rows[0].id
+
+    // status 显式写 'pending'：本步不可能 organized（还没有 standardized asset），
+    // 也不该依赖列默认值去表达「这一页还没整理完」这个业务事实。
+    const pageResult = await client.query(
+      `insert into ${this.schema}.pages (document_id, status)
+       values ($1, 'pending')
+       returning id`,
+      [documentId],
+    )
+    return pageResult.rows[0].id
+  }
+
+  /**
+   * 在**专用连接**上跑一个事务（与 StandardizeService 同一实现口径）。
+   *
+   * 为什么不能 pool.query：事务的 BEGIN/COMMIT 必须落在同一条物理连接上，
+   * pool.query 每次可能借出不同连接，那种事务是假的。
+   *
+   * @template T
+   * @param {(client: import('pg').PoolClient) => Promise<T>} work 事务体
+   * @returns {Promise<T>} 事务体返回值
+   */
+  async withTransaction(work) {
+    const client = await this.pool.connect()
+    let begun = false
+    try {
+      await client.query('BEGIN')
+      begun = true
+      const result = await work(client)
+      await client.query('COMMIT')
+      begun = false
+      return result
     } catch (error) {
-      throw this.translateDatabaseError(error, '推进到 registered')
+      if (begun) {
+        try {
+          await client.query('ROLLBACK')
+        } catch (rollbackError) {
+          this.log?.warn('导入登记事务回滚失败：%s', rollbackError?.message ?? String(rollbackError))
+        }
+      }
+      throw error
+    } finally {
+      // 必须归还：漏 release 会把连接池耗尽
+      client.release()
     }
   }
 

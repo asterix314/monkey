@@ -19,10 +19,14 @@
 // 连接配置通过插件 Config 提供，默认值匹配当前已核实的环境：
 //  PostgreSQL 18.6 / 库 wrongbook / schema app / peer 认证 / Unix socket
 
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
 import { Config, resolveConfig } from './config.js'
 import { ArchiveError } from './archive-store.js'
 import { ImportError, ImportService, importError } from './import-service.js'
 import { PageError, PageService } from './page-service.js'
+import { StandardizeError, StandardizeService } from './standardize-service.js'
 
 // 重新导出 Config：Cordis 在激活插件时读取 index.js 的 `Config` 校验 config 行，
 // 而 schema 的单一真源在 config.js（模块分工要求）。这里只做转发，不复制定义。
@@ -163,6 +167,28 @@ export async function apply(ctx, rawConfig) {
     log,
   })
 
+  // 第 6 步：标准化（DESIGN §10.3 / §12）。它同时依赖数据库与两份根目录：
+  //  · originalsRoot —— 只读原件（复用导入层的越界防护）
+  //  · processedRoot —— 只写派生图（标准化图 / 缩略图 / 临时目录）
+  // Python 脚本路径由本模块自身位置推导，不依赖配置：脚本与插件同包发布，
+  // 让用户在 profile 里再写一遍绝对路径只会多一处可以写错的地方。
+  const pluginDir = fileURLToPath(new URL('.', import.meta.url))
+  const standardizeService = new StandardizeService({
+    pool,
+    schema: config.schema,
+    processedRoot: config.processed_root,
+    originalsRoot: config.originals_root,
+    pythonPath: config.python_path,
+    scriptPath: join(pluginDir, 'python', 'standardize.py'),
+    timeoutMs: config.standardize_timeout_ms,
+    standardizeMaxEdge: config.standardized_max_edge,
+    thumbnailMaxEdge: config.thumbnail_max_edge,
+    jpegQuality: config.jpeg_quality,
+    pythonMaxOutputBytes: config.python_max_output_bytes,
+    identifyTimeoutMs: config.identify_timeout_ms,
+    log,
+  })
+
   // 把业务服务挂到 ctx 上，供同进程的其他 Host 插件/工具调用。
   // ctx.provide 返回 disposer，必须用 ctx.effect 持有，插件卸载时才会撤销。
   // 批量导入（DESIGN §15 第 5 步）**只**以业务方法的形式挂出来，不新增 HTTP 路由：
@@ -186,6 +212,11 @@ export async function apply(ctx, rawConfig) {
       attachCapture: (input) => pageService.attachCapture(input),
       setPreferredCapture: (input) => pageService.setPreferredCapture(input),
       listUngroupedCaptures: (input) => pageService.listUngroupedCaptures(input),
+      // 第 6 步：标准化（后端最小闭环；UI 与后台调度在 6B/6C）
+      standardize: (input) => standardizeService.startStandardize(input),
+      getStandardization: (input) => standardizeService.getStatus(input),
+      listTransforms: (input) => standardizeService.listTransforms(input),
+      openAssetForRead: (input) => standardizeService.openAssetForRead(input),
     }),
   )
 
@@ -347,6 +378,25 @@ export async function apply(ctx, rawConfig) {
     const value = body[field]
     if (typeof value !== 'string' || value === '') {
       throw new PageError('INVALID_BODY', `缺少必填字段：${field}`)
+    }
+    return value
+  }
+
+  /**
+   * 从请求体里取一个必填布尔字段。
+   *
+   * 只接受真正的布尔值：`"true"` / `1` / `"yes"` 一律拒绝。理由是 force
+   * 决定「要不要重做一次已经 ready 的标准化」—— 那是一次真实的计算与磁盘
+   * 写入，不该由客户端拼参数的巧合决定。
+   *
+   * @param {object} body 已解析的请求体
+   * @param {string} field 字段名
+   * @returns {boolean} 布尔值
+   */
+  function requireBooleanField(body, field) {
+    const value = body[field]
+    if (typeof value !== 'boolean') {
+      throw new StandardizeError('INVALID_BODY', `字段 ${field} 必须是布尔值`)
     }
     return value
   }
@@ -632,6 +682,137 @@ export async function apply(ctx, rawConfig) {
           return sendJson(res, 200, { ok: true, ...result })
         } catch (error) {
           return sendFailure(res, error, 'POST /wrongbook/pages/preferred')
+        }
+      },
+    }),
+  )
+
+  // ---- 第 6 步：标准化（3 条路由 / 4 个方法） ---------------------------
+  //
+  // 全部 kind:'exact'：宿主 WebRouteKind 只有 'exact' | 'prefix'，没有路径参数。
+  // 同一 path 的 GET/POST **必须**合并进一个 register —— 第二次
+  // `webServer.register()` 对同一 path 会抛 `webserver: duplicate exact route`，
+  // 拆成两条会让整个插件 apply() 失败。方法分派由 handler 自己做。
+  //
+  // 本切片**不注册** `/wrongbook/standardize/manual`：人工四角编辑器是 6C。
+  // 「先不实现、但也不占位」比「注册一个永远 501 的路由」安全 —— 后者会让
+  // 6C 在同一个 path 上二次注册而整体启动失败。
+
+  // ---- 路由 10/12：GET|POST /wrongbook/standardize ----------------------
+  //
+  // POST body {capture_id, mode:'auto', force?} → 202 {ok, job:{...}}
+  // GET  ?capture_id=<uuid>                     → 200 最新 transform + 两 asset + 诊断
+  ctx.effect(() =>
+    ctx.webServer.register({
+      kind: 'exact',
+      path: `${BASE}/standardize`,
+      async handler(req, res) {
+        if (rejected(req, res)) return
+        if (methodNotAllowed(res, ['GET', 'POST'], req.method)) return
+
+        if (req.method === 'POST') {
+          try {
+            const body = await readJsonBody(req)
+            const result = await standardizeService.startStandardize({
+              captureId: requireStringField(body, 'capture_id'),
+              // mode 缺省视为 auto：本切片只有这一种模式，显式写 auto 也接受。
+              // 其它值由服务层拒绝（INVALID_BODY），这里不重复判断，避免两处漂移。
+              mode: body.mode === undefined ? 'auto' : body.mode,
+              // force 必须是布尔；字符串 "true" 不算 —— 那样「有没有真的强制」
+              // 就取决于客户端拼参数的方式，而不是一个明确的契约。
+              force: body.force === undefined ? false : requireBooleanField(body, 'force'),
+            })
+            // 已 ready 且非 force 时是复用（200 语义，但协议统一 202 更简单：
+            // 客户端只关心「拿到的 job 是什么状态」，不关心是新建的还是复用的）。
+            return sendJson(res, 202, { ok: true, reused: result.reused, job: result.job })
+          } catch (error) {
+            return sendFailure(res, error, 'POST /wrongbook/standardize')
+          }
+        }
+
+        const url = new URL(req.url || '/', 'http://localhost')
+        const captureId = url.searchParams.get('capture_id')
+        try {
+          if (captureId === null || captureId === '') {
+            throw new StandardizeError('INVALID_BODY', '缺少必填参数：capture_id')
+          }
+          const status = await standardizeService.getStatus({ captureId })
+          return sendJson(res, 200, { ok: true, ...status })
+        } catch (error) {
+          return sendFailure(res, error, 'GET /wrongbook/standardize')
+        }
+      },
+    }),
+  )
+
+  // ---- 路由 11/12：GET /wrongbook/transforms --------------------------
+  // 版本历史摘要（不含完整 operations）：重做过的照片在这里能看到每个版本。
+  ctx.effect(() =>
+    ctx.webServer.register({
+      kind: 'exact',
+      path: `${BASE}/transforms`,
+      async handler(req, res) {
+        if (rejected(req, res)) return
+        if (methodNotAllowed(res, ['GET'], req.method)) return
+
+        const url = new URL(req.url || '/', 'http://localhost')
+        const captureId = url.searchParams.get('capture_id')
+        const rawLimit = url.searchParams.get('limit')
+        const limit = rawLimit !== null && /^\d+$/.test(rawLimit) ? Number(rawLimit) : undefined
+        try {
+          if (captureId === null || captureId === '') {
+            throw new StandardizeError('INVALID_BODY', '缺少必填参数：capture_id')
+          }
+          const { items } = await standardizeService.listTransforms({ captureId, limit })
+          return sendJson(res, 200, { ok: true, items })
+        } catch (error) {
+          return sendFailure(res, error, 'GET /wrongbook/transforms')
+        }
+      },
+    }),
+  )
+
+  // ---- 路由 12/12：GET /wrongbook/assets ------------------------------
+  // 按 asset_id 读一张**已 ready 的**派生图。
+  // 三道闸门在服务层：按 id 查库 → kind/status 校验 → 路径 containment。
+  // 这里只负责把流写出去，绝不回传 storage_path 或任何绝对路径。
+  ctx.effect(() =>
+    ctx.webServer.register({
+      kind: 'exact',
+      path: `${BASE}/assets`,
+      async handler(req, res) {
+        if (rejected(req, res)) return
+        if (methodNotAllowed(res, ['GET', 'HEAD'], req.method)) return
+
+        const url = new URL(req.url || '/', 'http://localhost')
+        const assetId = url.searchParams.get('asset_id')
+        try {
+          if (assetId === null || assetId === '') {
+            throw new StandardizeError('INVALID_BODY', '缺少必填参数：asset_id')
+          }
+          const { stream, size, mediaType } = await standardizeService.openAssetForRead(assetId)
+          res.writeHead(200, {
+            // 媒体类型以数据库记录为准（ready 时必填 image/*）
+            'content-type': mediaType,
+            'content-length': size,
+            // 派生图不可变：同一 asset_id 的内容一经 ready 就不再改写
+            // （重做会生成新的 transform/asset id），适合长缓存。
+            'cache-control': 'private, max-age=86400, immutable',
+            // 浏览器不得把派生图当成别的类型执行/嗅探
+            'x-content-type-options': 'nosniff',
+          })
+          if (req.method === 'HEAD') {
+            res.end()
+            stream.destroy()
+            return
+          }
+          stream.on('error', () => {
+            // 头已经发出去了，只能中断连接；不要试图改写状态码
+            res.destroy()
+          })
+          stream.pipe(res)
+        } catch (error) {
+          return sendFailure(res, error, 'GET /wrongbook/assets')
         }
       },
     }),

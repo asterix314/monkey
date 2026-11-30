@@ -17,18 +17,20 @@
 // 拿到 RETURNING 时，其他进程拿到的一定是 rowCount=0。正因如此，这个测试
 // 才能真的失败 —— 如果实现改成「先查再插」，就会有两个进程都拿到 RETURNING。
 
-import { link, open, readdir, readFile, rename, stat, unlink } from 'node:fs/promises'
+import { link, mkdir, open, readdir, readFile, rename, stat, unlink } from 'node:fs/promises'
 import path from 'node:path'
 
 /** 与 sql/002_seed_v1.sql 一致的最小字典（只用于分类名 join）。 */
+// id 是 Option A（登记时同事务建 Document）需要的：subjects.id / terms.id
+// 是 documents 的外键目标，字典行不带 id 会让登记直接报 CLASSIFICATION_UNRESOLVED。
 const SUBJECTS = {
-  math: { code: 'math', display_name: '数学', directory_name: '数学' },
-  chinese: { code: 'chinese', display_name: '语文', directory_name: '语文' },
-  english: { code: 'english', display_name: '英语', directory_name: '英语' },
+  math: { id: 's-math', code: 'math', display_name: '数学', directory_name: '数学' },
+  chinese: { id: 's-chinese', code: 'chinese', display_name: '语文', directory_name: '语文' },
+  english: { id: 's-english', code: 'english', display_name: '英语', directory_name: '英语' },
 }
 const TERMS = {
-  g1t1: { code: 'g1t1', display_name: '一年级上学期', directory_name: '一年级上' },
-  g1t2: { code: 'g1t2', display_name: '一年级下学期', directory_name: '一年级下' },
+  g1t1: { id: 't-g1t1', code: 'g1t1', display_name: '一年级上学期', directory_name: '一年级上' },
+  g1t2: { id: 't-g1t2', code: 'g1t2', display_name: '一年级下学期', directory_name: '一年级下' },
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -62,6 +64,24 @@ export function createFileBackedPool({ dir, schema = 'app' }) {
    * 变成「排队」，那就不再是同一时刻的仲裁了。
    */
   async function withLock(key, fn) {
+    const release = await acquireLock(key)
+    try {
+      return await fn()
+    } finally {
+      await release()
+    }
+  }
+
+  /**
+   * 抢一个命名锁并返回**释放函数**（而不是在 fn 结束时自动释放）。
+   *
+   * 事务需要「锁住一个 capture 直到 COMMIT/ROLLBACK」，锁的生命周期因此
+   * 跨越多次 await。withLock 的「进 fn 出 fn」模型表达不了，所以拆出这个版本。
+   *
+   * @param {string} key 锁键
+   * @returns {Promise<() => Promise<void>>} 释放函数（必须调用）
+   */
+  async function acquireLock(key) {
     const lockPath = path.join(locksDir, `${key}.lock`)
     const deadline = Date.now() + 20000
     let handle = null
@@ -75,9 +95,10 @@ export function createFileBackedPool({ dir, schema = 'app' }) {
         await sleep(2 + Math.floor(Math.random() * 8))
       }
     }
-    try {
-      return await fn()
-    } finally {
+    let released = false
+    return async () => {
+      if (released) return
+      released = true
       // 先关句柄再删文件：Windows/9p 上句柄未释放时 unlink 会失败
       await handle.close().catch(() => {})
       await unlink(lockPath).catch(() => {})
@@ -299,10 +320,382 @@ export function createFileBackedPool({ dir, schema = 'app' }) {
     await rename(temp, target)
   }
 
+  // =====================================================================
+  // 事务（Option A：登记时必须在同一事务里建 Document + Page）
+  // =====================================================================
+  //
+  // 这里的实现方式与 rows 一致：**让内核提供原子性**，不靠进程内状态。
+  //
+  //   · documents / pages 各存成 <dir>/documents/<id>.json、<dir>/pages/<id>.json
+  //   · 但事务的「回滚」靠 **overlay**：事务内的写入不落盘，只记在内存，
+  //     COMMIT 时才把 overlay 写进文件。这样 ROLLBACK 天然是「什么都不做」。
+  //   · 行锁：复用 locks/ 下的 <capture-id>.lock，FOR UPDATE 时持有到
+  //     COMMIT/ROLLBACK 才释放。跨进程因此真的串行化。
+  //   · 并发唯一性（uq_captures_sha256）仍由 INSERT 的 link() 仲裁，与本层无关。
+  //
+  // 为什么这仍然是一个**有意义的**并发测试：两个进程各自独立持有锁文件与
+  // overlay，谁能拿到 capture 锁由内核决定；拿不到的那个会阻塞到赢家 COMMIT，
+  // 然后读到 page_id 已非空 → 幂等返回。这正好覆盖「同哈希只建一个 Page」。
+  const documentsDir = path.join(dir, 'documents')
+  const pagesDir = path.join(dir, 'pages')
+  const docPath = (id) => path.join(documentsDir, `${id}.json`)
+  const pagePath = (id) => path.join(pagesDir, `${id}.json`)
+
+  /** 读一个 JSON 目录，返回 [id, row] 列表（目录不存在时为空）。 */
+  async function readTable(tableDir) {
+    let names
+    try {
+      names = await readdir(tableDir)
+    } catch (error) {
+      if (error.code === 'ENOENT') return []
+      throw error
+    }
+    const out = []
+    for (const name of names) {
+      if (!name.endsWith('.json')) continue
+      try {
+        out.push(JSON.parse(await readFile(path.join(tableDir, name), 'utf8')))
+      } catch {
+        // 半截文件（另一个进程正在写）：跳过，下一次读就完整了
+      }
+    }
+    return out
+  }
+
+  /** 造一个 pg 形状的约束错误。 */
+  function constraintError(code, constraint, message) {
+    const error = new Error(message)
+    error.code = code
+    error.constraint = constraint
+    return error
+  }
+
+  /** 按 directory_name 反查科目/学期 id（恢复分支用）。 */
+  function classificationByPath(params) {
+    const subject = Object.values(SUBJECTS).find((row) => row.directory_name === params[0])
+    const term = Object.values(TERMS).find((row) => row.directory_name === params[1])
+    return {
+      rows: [{ subject_id: subject === undefined ? null : subject.id, term_id: term === undefined ? null : term.id }],
+      rowCount: 1,
+    }
+  }
+
+  /**
+   * 开一个事务。返回的对象与 pg 的 PoolClient 同形（query / release）。
+   *
+   * @returns {object} 事务客户端
+   */
+  function createTransaction() {
+    /** 事务内已写入的 capture（id -> 行）；COMMIT 时合并进 rows */
+    const captureOverlay = new Map()
+    /** 事务内新建的 document / page（已带 id） */
+    const documentOverlay = []
+    const pageOverlay = []
+    /** 事务持有的锁释放函数 */
+    const releases = []
+    let finished = false
+    let counter = 0
+    const nextLocalId = (prefix) => `${prefix}-${process.pid}-${Date.now()}-${(counter += 1)}`
+
+    const readCaptureInTx = async (id) => {
+      if (captureOverlay.has(id)) return captureOverlay.get(id)
+      const all = await listRows()
+      return all.find((row) => row.id === id)
+    }
+
+    /**
+     * 找到某张 capture 的 sha256（锁键 + 落盘路径都靠它）。
+     *
+     * overlay 里的新行还没有 sha256？不可能：事务只会 UPDATE 既有 capture，
+     * 从不 INSERT captures（预留由事务外的 reserve 完成）。
+     */
+    const hexOf = async (id) => {
+      const row = await readCaptureInTx(id)
+      return row === undefined ? null : row.sha256
+    }
+
+    return {
+      async query(sql, params = []) {
+        const text = String(sql).replace(/\s+/g, ' ').trim()
+
+        if (/^begin$/i.test(text)) return { rows: [], rowCount: 0, command: 'BEGIN' }
+
+        if (/^commit$/i.test(text)) {
+          if (finished) return { rows: [], rowCount: 0, command: 'COMMIT' }
+          finished = true
+          try {
+            // captures：overlay 只有既有行，按 sha256 覆盖写回。
+            //
+            // **不能**再 withLock(`row-${hex}`)：FOR UPDATE 已经在同一个键上
+            // 持着锁，再抢一次就是自死锁（本进程等自己），20 秒后超时，
+            // 表现成「赢家也失败、记录卡在 copied」。这里直接写：锁已经是我们的。
+            for (const [, row] of captureOverlay) {
+              const copy = { ...row }
+              delete copy.sha256Buffer
+              await withTempWrite(rowPath(row.sha256), JSON.stringify(copy))
+            }
+            // documents / pages：新行直接落盘（新 id 不可能撞）
+            if (documentOverlay.length > 0) await mkdir(documentsDir, { recursive: true })
+            if (pageOverlay.length > 0) await mkdir(pagesDir, { recursive: true })
+            for (const row of documentOverlay) await withTempWrite(docPath(row.id), JSON.stringify(row))
+            for (const row of pageOverlay) await withTempWrite(pagePath(row.id), JSON.stringify(row))
+          } finally {
+            // **无论如何都要放锁**：提交过程中途抛错时若不释放，调用方随后的
+            // recordFailure（走事务外的 UPDATE，需要同一把行锁）会等到超时，
+            // 把一个普通的 IO 失败放大成「锁超时」的二次故障。
+            for (const release of releases) await release()
+          }
+          return { rows: [], rowCount: 0, command: 'COMMIT' }
+        }
+
+        if (/^rollback$/i.test(text)) {
+          if (finished) return { rows: [], rowCount: 0, command: 'ROLLBACK' }
+          finished = true
+          // 什么都不写 = 回滚。这正是「不留孤儿 Document/Page」的保证点
+          captureOverlay.clear()
+          documentOverlay.length = 0
+          pageOverlay.length = 0
+          for (const release of releases) await release()
+          return { rows: [], rowCount: 0, command: 'ROLLBACK' }
+        }
+
+        // ---- 锁 Capture 并读当前状态（pg: SELECT ... FOR UPDATE）----
+        if (/^select id, status, page_id from app\.captures where id = \$1( for update)?$/i.test(text)) {
+          const id = params[0]
+          if (/for update/i.test(text)) {
+            // 锁键必须是跨进程稳定的：用 sha256（capture 的物理主键在行文件里）
+            const hex = await hexOf(id)
+            if (hex !== null) {
+              // 先抢锁再重新读一次：等锁期间赢家可能已经 COMMIT 了
+              releases.push(await acquireLock(`row-${hex}`))
+              captureOverlay.delete(id)
+            }
+          }
+          const row = await readCaptureInTx(id)
+          return row === undefined
+            ? { rows: [], rowCount: 0 }
+            : { rows: [{ id: row.id, status: row.status, page_id: row.page_id }], rowCount: 1 }
+        }
+
+        // ---- 按路径反查分类 ----
+        if (/^select \(select id from app\.subjects/i.test(text)) {
+          return classificationByPath(params)
+        }
+
+        // ---- INSERT documents ----
+        if (/^insert into app\.documents/i.test(text)) {
+          // file-backed 池面向**跨进程真并发**，不做故障注入：故障注入在
+          // strict-mock 里做（那里能精确控制单进程的失败点）。
+          const subject = Object.values(SUBJECTS).find((row) => row.id === params[0])
+          const term = Object.values(TERMS).find((row) => row.id === params[1])
+          if (subject === undefined) {
+            throw constraintError('23503', 'fk_documents_subject_id', `subject ${params[0]} 不存在`)
+          }
+          if (term === undefined) {
+            throw constraintError('23503', 'fk_documents_term_id', `term ${params[1]} 不存在`)
+          }
+          const row = {
+            id: nextLocalId('doc'),
+            subject_id: params[0],
+            term_id: params[1],
+            source_type: 'other',
+            title: null,
+            document_date: null,
+            created_at: new Date().toISOString(),
+          }
+          documentOverlay.push(row)
+          return { rows: [{ id: row.id }], rowCount: 1 }
+        }
+
+        // ---- INSERT pages ----
+        if (/^insert into app\.pages/i.test(text)) {
+          const statusMatch = /values \(\$1, '([a-z]+)'\)/i.exec(text)
+          const status = statusMatch === null ? 'pending' : statusMatch[1]
+          const documentId = params[0]
+          const documentExists =
+            documentOverlay.some((row) => row.id === documentId) ||
+            (await readTable(documentsDir)).some((row) => row.id === documentId)
+          if (!documentExists) {
+            throw constraintError('23503', 'fk_pages_document_id', `document ${documentId} 不存在`)
+          }
+          if (status === 'organized') {
+            throw constraintError('P0001', 'trig_pages_status_transition', 'page cannot be organized without a preferred capture')
+          }
+          const row = {
+            id: nextLocalId('page'),
+            document_id: documentId,
+            page_number: null,
+            preferred_capture_id: null,
+            status,
+            notes: null,
+            created_at: new Date().toISOString(),
+          }
+          pageOverlay.push(row)
+          return { rows: [{ id: row.id }], rowCount: 1 }
+        }
+
+        // ---- UPDATE captures ----
+        if (/^update app\.captures/i.test(text)) {
+          const whereIndex = text.search(/\bwhere\b/i)
+          const setPart = text.slice(0, whereIndex)
+          const wherePart = text.slice(whereIndex)
+          const idMatch = /where id = \$1/i.exec(wherePart)
+          if (idMatch === null) {
+            throw new Error(`file-backed：事务内 UPDATE captures 只支持 where id = $1 → ${text.slice(0, 120)}`)
+          }
+          const id = params[0]
+          const row = await readCaptureInTx(id)
+          if (row === undefined) return { rows: [], rowCount: 0 }
+
+          const literalStatus = /status = '([a-z]+)'/i.exec(wherePart)
+          if (literalStatus !== null && row.status !== literalStatus[1]) {
+            return { rows: [], rowCount: 0 }
+          }
+          const statusIn = /status in \(([^)]*)\)/i.exec(wherePart)
+          if (statusIn !== null) {
+            const allowed = statusIn[1].split(',').map((part) => part.trim().replace(/^'|'$/g, ''))
+            if (!allowed.includes(row.status)) return { rows: [], rowCount: 0 }
+          }
+          if (/page_id is null/i.test(wherePart) && row.page_id !== null) {
+            return { rows: [], rowCount: 0 }
+          }
+
+          const assignments = []
+          for (const chunk of setPart.replace(/^\s*update app\.captures\s+set\s+/i, '').split(',')) {
+            const part = chunk.trim()
+            if (part === '') continue
+            const literal = part.match(/^(status|last_error)\s*=\s*'([^']*)'$/i)
+            if (literal !== null) {
+              assignments.push({ column: literal[1].toLowerCase(), value: literal[2] })
+              continue
+            }
+            const nullValue = part.match(/^(last_error|page_id)\s*=\s*null$/i)
+            if (nullValue !== null) {
+              assignments.push({ column: nullValue[1].toLowerCase(), value: null })
+              continue
+            }
+            const bound = part.match(/^(page_id|status|last_error)\s*=\s*\$(\d+)$/i)
+            if (bound !== null) {
+              assignments.push({ column: bound[1].toLowerCase(), value: params[Number(bound[2]) - 1] })
+              continue
+            }
+            throw new Error(`file-backed：事务内 UPDATE captures 不认识的赋值 "${part}" → ${text.slice(0, 160)}`)
+          }
+
+          const patch = {}
+          for (const { column, value } of assignments) patch[column] = value
+
+          const nextStatus = patch.status ?? row.status
+          if (nextStatus !== row.status) {
+            const allowed =
+              (row.status === 'reserved' && (nextStatus === 'copied' || nextStatus === 'registered')) ||
+              (row.status === 'copied' && nextStatus === 'registered') ||
+              (row.status === 'registered' && nextStatus === 'registered')
+            if (!allowed) {
+              throw constraintError('P0001', 'trig_captures_status_transition', `illegal capture status transition: ${row.status} -> ${nextStatus}`)
+            }
+          }
+          if (nextStatus === 'registered') {
+            const complete =
+              typeof (patch.media_type ?? row.media_type) === 'string' &&
+              /^image\//.test(patch.media_type ?? row.media_type) &&
+              Number(patch.byte_size ?? row.byte_size) > 0 &&
+              Number(patch.width ?? row.width) > 0 &&
+              Number(patch.height ?? row.height) > 0
+            if (!complete) {
+              throw constraintError('23514', 'chk_captures_registered_complete', 'registered 必须带完整媒体信息')
+            }
+          }
+          const next = { ...row, ...patch }
+          captureOverlay.set(id, next)
+          return { rows: [{ ...next }], rowCount: 1, command: 'UPDATE' }
+        }
+
+        // ---- UPDATE pages ----
+        if (/^update app\.pages/i.test(text)) {
+          const whereIndex = text.search(/\bwhere\b/i)
+          const setPart = text.slice(0, whereIndex)
+          const wherePart = text.slice(whereIndex)
+          const idMatch = /where id = \$(\d+)/i.exec(wherePart)
+          if (idMatch === null) {
+            throw new Error(`file-backed：事务内 UPDATE pages 缺少 where id → ${text.slice(0, 120)}`)
+          }
+          const pageId = params[Number(idMatch[1]) - 1]
+          const committedPages = await readTable(pagesDir)
+          const index = pageOverlay.findIndex((row) => row.id === pageId)
+          const page = index >= 0 ? pageOverlay[index] : committedPages.find((row) => row.id === pageId)
+          if (page === undefined) return { rows: [], rowCount: 0 }
+
+          const assignments = []
+          for (const chunk of setPart.replace(/^\s*update app\.pages\s+set\s+/i, '').split(',')) {
+            const part = chunk.trim()
+            if (part === '') continue
+            const bound = part.match(/^(preferred_capture_id|status|notes|page_number)\s*=\s*\$(\d+)$/i)
+            if (bound === null) {
+              throw new Error(`file-backed：事务内 UPDATE pages 不认识的赋值 "${part}" → ${text.slice(0, 160)}`)
+            }
+            assignments.push({ column: bound[1].toLowerCase(), value: params[Number(bound[2]) - 1] })
+          }
+          const patch = {}
+          for (const { column, value } of assignments) {
+            if (column === 'status') {
+              throw new Error('file-backed：本步不允许 UPDATE pages.status（Page 状态由第 7 步驱动）')
+            }
+            patch[column] = value
+          }
+
+          // fk_pages_preferred_capture_id
+          if (patch.preferred_capture_id !== undefined && patch.preferred_capture_id !== null) {
+            const capture = await readCaptureInTx(patch.preferred_capture_id)
+            if (capture === undefined) {
+              throw constraintError('23503', 'fk_pages_preferred_capture_id', 'preferred capture 不存在')
+            }
+            if (capture.page_id !== pageId) {
+              throw constraintError('23503', 'fk_pages_preferred_capture_id', 'preferred capture 不属于本页')
+            }
+          }
+
+          const next = { ...page, ...patch }
+          if (index >= 0) pageOverlay[index] = next
+          else pageOverlay.push(next)
+          return { rows: [{ ...next }], rowCount: 1, command: 'UPDATE' }
+        }
+
+        throw new Error(`file-backed：事务内收到未预期的 SQL → ${text.slice(0, 160)}`)
+      },
+
+      release() {
+        if (!finished) {
+          // 漏收尾：等价于回滚（overlay 本来就没落盘），但要释放锁
+          finished = true
+          captureOverlay.clear()
+          documentOverlay.length = 0
+          pageOverlay.length = 0
+          for (const release of releases) release().catch(() => {})
+        }
+      },
+    }
+  }
+
   return {
+    /**
+     * 借一条事务连接（与 pg 的 pool.connect 同形）。
+     *
+     * 必须在调用方 finally 里 release()，否则锁不会被释放（测试会 timeout）。
+     */
+    connect: async () => createTransaction(),
+    documents: () => readTable(documentsDir),
+    pages: () => readTable(pagesDir),
     async query(sql, params = []) {
       const normalized = String(sql).replace(/\s+/g, ' ').trim()
 
+      // 按 directory_name 反查分类（恢复分支在事务外发这条 SQL）。
+      // **必须放在下面「按 code 查字典」之前**：这条 SQL 也含 `from app.subjects`，
+      // 先被后者匹配就会拿目录名当 code 去查，永远查不到 → 误报
+      // CLASSIFICATION_UNRESOLVED，把一条完全正常的恢复判死。
+      if (/^select \(select id from app\.subjects/i.test(normalized)) {
+        return classificationByPath(params)
+      }
       if (/from app\.subjects/i.test(normalized)) {
         const row = SUBJECTS[params[0]]
         return row ? { rows: [{ ...row }], rowCount: 1 } : { rows: [], rowCount: 0 }
