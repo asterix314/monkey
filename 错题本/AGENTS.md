@@ -36,24 +36,30 @@
 
 **当前可用性（实测，2026-11-30）**：
 
-| 路由 | 状态 |
-|---|---|
-| `workbuddy` + `kimi-k3.1-pro` | ✅ 可用（planner） |
-| `deepseek-official` + `deepseek-flash` | ✅ 实测可用（coder） |
-| `siliconflow1` + `zai-org/GLM-5.3` | ⚠️ **配置已存在但本会话未生效**（reviewer） |
+| 路由 | `workflow` 流水线 | 直接用 `subagent` 工具 |
+|---|---|---|
+| `workbuddy` + `kimi-k3.1-pro` | ✅ | ✅ |
+| `deepseek-official` + `deepseek-flash` | ✅ | ✅ |
+| `siliconflow1` + `zai-org/GLM-5.3` | ✅ **已验证** | ❌ 被拒 |
 
-⚠️ **reviewer 尚需重启才能生效**：`allowedModels` 里已有 `siliconflow1` + `zai-org/GLM-5.3`
-（`cordis.patch.yml` 2026-11-30 15:41 已写入），但**会话的模型白名单是会话启动时的快照**，
-实测报 `child LLM route "siliconflow1/zai-org/GLM-5.3" is not allowed for this Session`。
-**重启 DSH 或新开会话后才可用。** 在此之前 reviewer 暂用 `workbuddy` + `glm-5.3` 兜底
-（≠工作流降级，仍是同一 reviewer 角色，只是换渠道）。
+**结论：三模型流水线的新路由全部可用，按 §2.2 用 `workflow` 编排即可。**
+
+⚠️ **一个已知差异（不要被误导）**：直接用 `subagent` 工具指定
+`siliconflow1` + `zai-org/GLM-5.3` 会报
+`child LLM route "siliconflow1/zai-org/GLM-5.3" is not allowed for this Session`。
+原因不是配置缺失——`allowedModels` 里已经有了，`llm-pi-ai` 里也定义了该 provider。
+真正原因是 `subagent` 工具的会话策略是**一次性写入的持久会话状态**
+（`dsh-tool-subagent` 的 `subagentModelSelectionProjectionDefinition.apply`：
+`if (policy !== null ...) return policy`，第一个 `subagent/model-selection-policy` 事件生效后永不更新），
+**重启 DSH 也只是重放同一份会话日志，不会刷新**；只有新开会话才会重新取配置。
+而 `workflow` 的 `agent()` 走另一条路径，不受这个快照限制，故已可用。
+
+因此：**需要 reviewer 走 siliconflow 时，用 `workflow`，不要用 `subagent` 单独探测**；
+用 `subagent` 探测得到失败结论不代表流水线不可用。
 
 **前提条件**：`siliconflow1` 通过环境变量 `SILICONFLOW1_API_KEY` 取密钥
-（`cordis.patch.yml` 的 `apiKeyEnv`）。重启后若报鉴权失败，先确认该变量在**启动 DSH 的环境**里存在。
-沙箱内看不到宿主 DSH 进程的环境变量，无法代为核实。
-
-若报 `child LLM route ... is not allowed`：先确认 `allowedModels` 里有该 provider+model 组合，
-再确认会话是否在配置修改之后启动；两者都满足仍报错才算配置被回退。
+（`cordis.patch.yml` 的 `apiKeyEnv`）。沙箱内看不到宿主 DSH 进程的环境变量，无法代为核实；
+若报鉴权失败，先确认该变量在**启动 DSH 的环境**里存在。
 
 ### 2.2 编排方式
 
@@ -71,9 +77,11 @@ const code = await agent(coderPrompt, {
 const review = await agent(reviewerPrompt, {
   label: 'reviewer', phase: '审查',
   provider: 'siliconflow1', model: 'zai-org/GLM-5.3'
-  // 重启前兜底：provider: 'workbuddy', model: 'glm-5.3'
 });
 ```
+
+注意：`agent()` 传入不允许的路由会**返回 null 而不是抛错**，所以关键环节应显式判空，
+必要时降级到备选路由并把实际用的路由记进返回值，避免静默丢审查。
 
 ### 2.3 成本原则
 
