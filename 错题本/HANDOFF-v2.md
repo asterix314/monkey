@@ -27,8 +27,10 @@
 使卷面充满长方形图像边缘；归组放在标准化之后，用 SIFT + OCR 双证据。
 
 重要约定：
-- 三模型流水线强制：planner=kimi-k3.1-pro(workbuddy)、
-  coder=deepseek-v4.1-flash(workbuddy-global,零成本)、reviewer=glm-5.3(workbuddy)
+- 三模型流水线强制（2026-11-30 调整）：
+  planner = kimi-k3.1-pro（workbuddy）
+  coder   = deepseek-v4.1-flash（deepseek-official，该渠道模型 id 为 deepseek-flash）
+  reviewer= zai-org/GLM-5.3（siliconflow1）
 - reviewer prompt 必须只列改动文件+函数行号，不通读全文（AGENTS.md 2.3 节）
 - 产品代码必须走 coder+reviewer；测试和配置 Lead 可写但必须 reviewer 复核
 
@@ -105,9 +107,13 @@ PostgreSQL 18.6，库 wrongbook，schema app
 ### 2.6 子代理白名单
 
 ```
-已含 workbuddy-global 的 deepseek-v4.1-flash 和 deepseek-v4.1-flash-sg（2026-11-27 配置）
-已验证：本会话创建的 probe 子代理确实走了 workbuddy-global
-注意：新会话的 list_subagent_models 才会正确显示，旧会话不追溯
+2026-11-30 起流水线走三个渠道：
+- workbuddy        + kimi-k3.1-pro          （planner）
+- deepseek-official+ deepseek-flash         （coder，实测可用）
+- siliconflow1     + zai-org/GLM-5.3        （reviewer，需重启 DSH 后生效）
+
+注意：会话的模型白名单是**会话启动时的快照**。配置里加了新路由，旧会话不追溯，
+会报 child LLM route ... is not allowed for this Session —— 重启或新开会话才生效。
 ```
 
 ---

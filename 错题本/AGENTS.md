@@ -19,24 +19,41 @@
 
 ### 2.1 角色与模型
 
-| 层级 | 模型 | Provider | 倍率 | 职责 |
-|---|---|---|---|---|
-| **planner** | `kimi-k3.1-pro` | `workbuddy` | ×0.97 | 拆解任务、指出风险与验收标准，不写成品 |
-| **coder** | `deepseek-v4.1-flash` | `workbuddy-global` | **×0.00** | 按规划写完整代码/SQL |
-| **reviewer** | `glm-5.3` | `workbuddy` | ×0.69 | 只挑真正的问题，输出 PASS/FAIL + 问题清单 |
+| 层级 | 模型 | Provider | 职责 |
+|---|---|---|---|
+| **planner** | `kimi-k3.1-pro` | `workbuddy` | 拆解任务、指出风险与验收标准，不写成品 |
+| **coder** | `deepseek-v4.1-flash`（该渠道模型 id 为 `deepseek-flash`） | `deepseek-official` | 按规划写完整代码/SQL |
+| **reviewer** | `zai-org/GLM-5.3` | `siliconflow1` | 只挑真正的问题，输出 PASS/FAIL + 问题清单 |
 
-**Provider 是两个独立的区，倍率不同**：
+> **2026-11-30 用户调整**：coder 与 reviewer 从 WorkBuddy 迁出，改用各自的官方/第三方渠道；
+> planner 保持 WorkBuddy 不变。
 
-- `workbuddy` = 国内区（cn）
-- `workbuddy-global` = 国际区（global）
+**Provider id 以配置文件中的实际 id 为准（显示名与 id 不同，写脚本要用 id）**：
 
-`deepseek-v4.1-flash` 在两区倍率不同（国内 ×0.11、国际 ×0.00），其余模型两区一致。
-**coder 必须用 `workbuddy-global` 才是零成本。** 权威数据源是
-`~/.dsh/profiles/web/cordis.patch.yml` 里各模型的 `creditMultiplier` 字段。
+- `workbuddy` = WorkBuddy 国内区（cn）
+- `deepseek-official` = DeepSeek 官方（显示名 “DeepSeek”）
+- `siliconflow1` = 硅基流动（显示名 “siliconflow”），定义在 `@deepseek-ai/dsh-llm-pi-ai`
 
-子代理白名单（`subagent-model-selection-settings.allowedModels`）**已含**
-`workbuddy-global` 的 `deepseek-v4.1-flash`（2026-11-27 配置）。
-若新会话仍报 `child LLM route ... is not allowed`，检查该配置是否被回退。
+**当前可用性（实测，2026-11-30）**：
+
+| 路由 | 状态 |
+|---|---|
+| `workbuddy` + `kimi-k3.1-pro` | ✅ 可用（planner） |
+| `deepseek-official` + `deepseek-flash` | ✅ 实测可用（coder） |
+| `siliconflow1` + `zai-org/GLM-5.3` | ⚠️ **配置已存在但本会话未生效**（reviewer） |
+
+⚠️ **reviewer 尚需重启才能生效**：`allowedModels` 里已有 `siliconflow1` + `zai-org/GLM-5.3`
+（`cordis.patch.yml` 2026-11-30 15:41 已写入），但**会话的模型白名单是会话启动时的快照**，
+实测报 `child LLM route "siliconflow1/zai-org/GLM-5.3" is not allowed for this Session`。
+**重启 DSH 或新开会话后才可用。** 在此之前 reviewer 暂用 `workbuddy` + `glm-5.3` 兜底
+（≠工作流降级，仍是同一 reviewer 角色，只是换渠道）。
+
+**前提条件**：`siliconflow1` 通过环境变量 `SILICONFLOW1_API_KEY` 取密钥
+（`cordis.patch.yml` 的 `apiKeyEnv`）。重启后若报鉴权失败，先确认该变量在**启动 DSH 的环境**里存在。
+沙箱内看不到宿主 DSH 进程的环境变量，无法代为核实。
+
+若报 `child LLM route ... is not allowed`：先确认 `allowedModels` 里有该 provider+model 组合，
+再确认会话是否在配置修改之后启动；两者都满足仍报错才算配置被回退。
 
 ### 2.2 编排方式
 
@@ -49,17 +66,22 @@ const plan = await agent(plannerPrompt, {
 });
 const code = await agent(coderPrompt, {
   label: 'coder', phase: '执行',
-  provider: 'workbuddy-global', model: 'deepseek-v4.1-flash'   // 国际区，×0.00
+  provider: 'deepseek-official', model: 'deepseek-flash'
 });
 const review = await agent(reviewerPrompt, {
   label: 'reviewer', phase: '审查',
-  provider: 'workbuddy', model: 'glm-5.3'
+  provider: 'siliconflow1', model: 'zai-org/GLM-5.3'
+  // 重启前兜底：provider: 'workbuddy', model: 'glm-5.3'
 });
 ```
 
 ### 2.3 成本原则
 
-**实测成本结构**（本项目全流程 1383 步）：reviewer 占 86%，planner 14%，coder 0%。
+> **口径变更（2026-11-30）**：下面的成本结构是**迁移到 deepseek-official / siliconflow1 之前**在 WorkBuddy
+> 上测得的，仅作历史参考。`creditMultiplier` 是 WorkBuddy 的计费字段，对新的两个渠道不适用，
+> 新渠道按各自 API 计费，**成本结构需重新实测**，不要沿用旧结论。
+
+**历史实测（WorkBuddy 时期，1383 步）**：reviewer 占 86%，planner 14%，coder 0%。
 
 reviewer 的消耗构成里 **cacheRead 占 91.4%**——不是它想得多，是它**反复重读同一批大文件**。
 当前代码库 6323 行，每轮通读一遍就会产生巨量 cacheRead。
@@ -85,8 +107,9 @@ reviewer 的消耗构成里 **cacheRead 占 91.4%**——不是它想得多，�
 **例外（仍需通读）**：首次审查新模块、改动跨 3 个以上文件且相互耦合、
 reviewer 主动要求看未改动文件（说明 prompt 上下文不足，应补摘要而非放开通读）。
 
-**reviewer 模型不换**：保持 `glm-5.3`。不换成 deepseek 的原因——它与 coder 同模型，
-存在自证风险，且从未验证过其审查能力。省成本只靠缩小输入，不降模型质量。
+**reviewer 模型不变**：仍是 GLM-5.3 系列（原 `workbuddy` + `glm-5.3`，现 `siliconflow1` + `zai-org/GLM-5.3`）。
+**不换成 deepseek 系列**的原因不变——它与 coder 同模型，存在自证风险，且从未验证过其审查能力。
+省成本只靠缩小输入，不降模型质量。
 
 ### 2.4 门槛规则（用户 2026-11-27 明确）
 
