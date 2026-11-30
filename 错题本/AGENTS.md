@@ -22,8 +22,11 @@
 | 层级 | 模型 | Provider | 职责 |
 |---|---|---|---|
 | **planner** | `kimi-k3.1-pro` | `workbuddy` | 拆解任务、指出风险与验收标准，不写成品 |
-| **coder** | `deepseek-v4.1-flash`（该渠道模型 id 为 `deepseek-flash`） | `deepseek-official` | 按规划写完整代码/SQL |
+| **coder** | `deepseek-v4.1-flash` | `workbuddy` | 按规划写完整代码/SQL |
 | **reviewer** | `zai-org/GLM-5.3` | `siliconflow1` | 只挑真正的问题，输出 PASS/FAIL + 问题清单 |
+
+> **2026-11-30 晚**：coder 从 `deepseek-official` 改回 `workbuddy`（国内区 cn）。
+> planner / reviewer 不变。
 
 三条路由均已实测可用（2026-11-30）。
 
@@ -31,8 +34,7 @@
 
 | 实际 id | 显示名 |
 |---|---|
-| `workbuddy` | WorkBuddy |
-| `deepseek-official` | DeepSeek |
+| `workbuddy` | WorkBuddy（国内区 cn） |
 | `siliconflow1` | siliconflow |
 
 **只用 `workflow` 编排，不要用 `subagent` 探路**：`subagent` 的模型白名单是会话建立时
@@ -53,7 +55,7 @@ const plan = await agent(plannerPrompt, {
 });
 const code = await agent(coderPrompt, {
   label: 'coder', phase: '执行',
-  provider: 'deepseek-official', model: 'deepseek-flash'
+  provider: 'workbuddy', model: 'deepseek-v4.1-flash'
 });
 const review = await agent(reviewerPrompt, {
   label: 'reviewer', phase: '审查',
