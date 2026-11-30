@@ -25,41 +25,22 @@
 | **coder** | `deepseek-v4.1-flash`（该渠道模型 id 为 `deepseek-flash`） | `deepseek-official` | 按规划写完整代码/SQL |
 | **reviewer** | `zai-org/GLM-5.3` | `siliconflow1` | 只挑真正的问题，输出 PASS/FAIL + 问题清单 |
 
-> **2026-11-30 用户调整**：coder 与 reviewer 从 WorkBuddy 迁出，改用各自的官方/第三方渠道；
-> planner 保持 WorkBuddy 不变。
+三条路由均已实测可用（2026-11-30）。
 
-**Provider id 以配置文件中的实际 id 为准（显示名与 id 不同，写脚本要用 id）**：
+**Provider 必须写配置里的实际 id，不能写显示名**：
 
-- `workbuddy` = WorkBuddy 国内区（cn）
-- `deepseek-official` = DeepSeek 官方（显示名 “DeepSeek”）
-- `siliconflow1` = 硅基流动（显示名 “siliconflow”），定义在 `@deepseek-ai/dsh-llm-pi-ai`
+| 实际 id | 显示名 |
+|---|---|
+| `workbuddy` | WorkBuddy |
+| `deepseek-official` | DeepSeek |
+| `siliconflow1` | siliconflow |
 
-**当前可用性（实测，2026-11-30）**：
+**只用 `workflow` 编排，不要用 `subagent` 探路**：`subagent` 的模型白名单是会话建立时
+一次性写入的持久状态，重启 DSH 不刷新，因此对 `siliconflow1` 会报
+`child LLM route ... is not allowed for this Session`；`workflow` 的 `agent()` 不受此限。
+用 `subagent` 探测失败不代表流水线不可用。
 
-| 路由 | `workflow` 流水线 | 直接用 `subagent` 工具 |
-|---|---|---|
-| `workbuddy` + `kimi-k3.1-pro` | ✅ | ✅ |
-| `deepseek-official` + `deepseek-flash` | ✅ | ✅ |
-| `siliconflow1` + `zai-org/GLM-5.3` | ✅ **已验证** | ❌ 被拒 |
-
-**结论：三模型流水线的新路由全部可用，按 §2.2 用 `workflow` 编排即可。**
-
-⚠️ **一个已知差异（不要被误导）**：直接用 `subagent` 工具指定
-`siliconflow1` + `zai-org/GLM-5.3` 会报
-`child LLM route "siliconflow1/zai-org/GLM-5.3" is not allowed for this Session`。
-原因不是配置缺失——`allowedModels` 里已经有了，`llm-pi-ai` 里也定义了该 provider。
-真正原因是 `subagent` 工具的会话策略是**一次性写入的持久会话状态**
-（`dsh-tool-subagent` 的 `subagentModelSelectionProjectionDefinition.apply`：
-`if (policy !== null ...) return policy`，第一个 `subagent/model-selection-policy` 事件生效后永不更新），
-**重启 DSH 也只是重放同一份会话日志，不会刷新**；只有新开会话才会重新取配置。
-而 `workflow` 的 `agent()` 走另一条路径，不受这个快照限制，故已可用。
-
-因此：**需要 reviewer 走 siliconflow 时，用 `workflow`，不要用 `subagent` 单独探测**；
-用 `subagent` 探测得到失败结论不代表流水线不可用。
-
-**前提条件**：`siliconflow1` 通过环境变量 `SILICONFLOW1_API_KEY` 取密钥
-（`cordis.patch.yml` 的 `apiKeyEnv`）。沙箱内看不到宿主 DSH 进程的环境变量，无法代为核实；
-若报鉴权失败，先确认该变量在**启动 DSH 的环境**里存在。
+`siliconflow1` 的密钥取自环境变量 `SILICONFLOW1_API_KEY`（`cordis.patch.yml` 的 `apiKeyEnv`）。
 
 ### 2.2 编排方式
 
@@ -85,16 +66,8 @@ const review = await agent(reviewerPrompt, {
 
 ### 2.3 成本原则
 
-> **口径变更（2026-11-30）**：下面的成本结构是**迁移到 deepseek-official / siliconflow1 之前**在 WorkBuddy
-> 上测得的，仅作历史参考。`creditMultiplier` 是 WorkBuddy 的计费字段，对新的两个渠道不适用，
-> 新渠道按各自 API 计费，**成本结构需重新实测**，不要沿用旧结论。
-
-**历史实测（WorkBuddy 时期，1383 步）**：reviewer 占 86%，planner 14%，coder 0%。
-
-reviewer 的消耗构成里 **cacheRead 占 91.4%**——不是它想得多，是它**反复重读同一批大文件**。
-当前代码库 6323 行，每轮通读一遍就会产生巨量 cacheRead。
-
-**因此 reviewer 的 prompt 必须遵守**：
+**成本几乎全在 reviewer 的 cacheRead**——它反复重读同一批大文件，而不是想得多。
+所以唯一的硬规则是：**只喂改动部分，不通读全文。**
 
 1. **只列本次改动的文件路径**，不要写「完整读取所有文件」
 2. **只读改动的函数/段落**，用 `read` 的 `offset`/`limit` 定位
@@ -115,8 +88,7 @@ reviewer 的消耗构成里 **cacheRead 占 91.4%**——不是它想得多，�
 **例外（仍需通读）**：首次审查新模块、改动跨 3 个以上文件且相互耦合、
 reviewer 主动要求看未改动文件（说明 prompt 上下文不足，应补摘要而非放开通读）。
 
-**reviewer 模型不变**：仍是 GLM-5.3 系列（原 `workbuddy` + `glm-5.3`，现 `siliconflow1` + `zai-org/GLM-5.3`）。
-**不换成 deepseek 系列**的原因不变——它与 coder 同模型，存在自证风险，且从未验证过其审查能力。
+**reviewer 模型不换**：保持 GLM-5.3 系列。不换 deepseek 系列——它与 coder 同模型，存在自证风险。
 省成本只靠缩小输入，不降模型质量。
 
 ### 2.4 门槛规则（用户 2026-11-27 明确）

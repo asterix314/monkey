@@ -107,13 +107,14 @@ PostgreSQL 18.6，库 wrongbook，schema app
 ### 2.6 子代理白名单
 
 ```
-2026-11-30 起流水线走三个渠道：
-- workbuddy        + kimi-k3.1-pro          （planner）
-- deepseek-official+ deepseek-flash         （coder，实测可用）
-- siliconflow1     + zai-org/GLM-5.3        （reviewer，需重启 DSH 后生效）
+2026-11-30 起流水线走三个渠道（均已验证可用）：
+- workbuddy         + kimi-k3.1-pro     （planner）
+- deepseek-official + deepseek-flash    （coder）
+- siliconflow1      + zai-org/GLM-5.3   （reviewer）
 
-注意：会话的模型白名单是**会话启动时的快照**。配置里加了新路由，旧会话不追溯，
-会报 child LLM route ... is not allowed for this Session —— 重启或新开会话才生效。
+只用 workflow 编排，不要用 subagent 探路：subagent 的模型白名单是会话建立时
+一次性写入的持久状态，重启不刷新，对 siliconflow1 会报 not allowed for this Session。
+详见 AGENTS.md §2.1。
 ```
 
 ---
