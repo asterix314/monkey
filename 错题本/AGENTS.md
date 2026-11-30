@@ -143,6 +143,20 @@ DESIGN.md 第 15 节规定了实施顺序，**每步先写验收测试或检查�
 | node sharp | **未安装**，第一轮用 ImageMagick 替代 |
 | 工作区磁盘 | 193G 可用；C 盘 496G 可用 |
 
+### 4.1a Python 工具环境
+
+图像处理、OCR、算法验证等 Python 工作统一用 **`~/work/common`** 的 venv，不要每次新建：
+
+```bash
+~/work/common/.venv/bin/python your_script.py
+```
+
+该环境为 uv 管理（Python 3.14），**已装**：`opencv-python-headless`（含 SIFT/SURF）、
+`numpy`、`scipy`、`pandas`、`duckdb`、`scikit-learn`、`pillow`、`rapidocr` 3.10（PP-OCRv6，含 onnxruntime）。
+
+**需要新库时先问用户**，不要自行 `pip install`——那会改动用户的通用环境。
+缺库时把库名和用途告诉用户，由用户决定是否安装。
+
 ### 4.2 授权边界（重要）
 
 以下操作**必须先说明动作和后果，获得用户明确同意后才能执行**：
