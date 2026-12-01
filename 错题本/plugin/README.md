@@ -528,6 +528,44 @@ DESIGN 第 15 节第 6 步：**标准化与查看器**
 已交付的归组相关代码（`page-service.js` + 归组页，65 条断言）**保留不动**，
 等标准化就绪后再改为消费标准化图并接入 SIFT + OCR 召回；在此之前不继续投入该模块。
 
+### 13.0 第 6 步交付状态（2026-12-01）
+
+分三个切片推进，**6A / 6B 已交付，6C 未开始**。
+
+**6A — 标准化后端闭包**（`standardize-service.js` + `python-runner.js` + `python/standardize.py`）
+
+CV 基线：Lab `a` 通道分离纸张与木纹桌面 → 掩膜 → 最大连通域 → 逐边 RANSAC →
+交点 → 3×3 单应 → 按印刷方向定 0/90 朝向。**不假设任何纸张比例**，输出尺寸由
+检测到的四边形边长决定，不做放大。EXIF 只在解码时应用一次（`IMREAD_IGNORE_ORIENTATION`
++ 手工朝向，覆盖 1–8 含镜像）。3 条路由：`GET|POST /wrongbook/standardize`、
+`GET /wrongbook/transforms`、`GET /wrongbook/assets`。
+
+**6B — 后台调度 + 状态呈现 + 基础查看器**
+
+- `standardize-scheduler.js`（新）：FIFO 单并发，**串行覆盖整个执行期**（含 Python
+  进程），不是只串行预约。按 captureId 三层去重（预检窗口 / 排队 / 运行中）。
+  内存只存调度状态，业务事实仍以 `page_transforms + image_assets` 为唯一来源。
+- 导入成功后尽力入队；标准化失败**不阻塞**导入与浏览（DESIGN 约束 11）。
+- 启动恢复只重试「超时的最新 generating 且该 Capture 无任何完整 ready 版本」；
+  普通 `failed` 与 `NEEDS_REVIEW` 一律不自动重试。
+- `presentCapture` 增加 `standardizationStatus` / `displayUrl` / `thumbnailUrl` /
+  `standardizedUrl` / `needsReview` / `transformVersion`。**最新版本失败不回退旧
+  ready 版本**；Page 封面只用首选 Capture 自己的派生图，不跨 Capture 串图。
+- 前端拆出 `client.image-utils.js` / `client.image-viewer.js`，查看器为页面内模态，
+  缩放 0.1–8、平移边界、适应/100%/重置、原图与标准化图切换。
+- 有 `queued`/`generating` 时**页面级单例**每 2 秒刷新，无活动任务即停；卸载后不再
+  setState；前端**绝不**用 `Promise.all` 触发标准化。
+
+**6B 的一处真实缺陷（reviewer 发现，已修）**：调度器的入队预检把 `getStatus` 推导出的
+`job.status === 'failed'` 一刀切当终态，而**陈旧 `generating` 在真实 `getStatus` 里也推导
+成 `failed`** —— 启动恢复扫到的每一条候选都被自己的预检拒掉，自动恢复形同虚设。
+原测试用理想化 stub（`getStatus` 恒返回 `none`）绕开了这个断点，属「照着实现反推写测试」
+的典型。修复：预检按来源放行（`stale_recovery` 放行，普通导入仍为终态），并补
+**用真实 `getStatus` 走通 recoverOnStart → 入队 → force=true** 的集成断言 +
+变异验证（把预检改回一刀切，测试立即报红）。
+
+**6C — 人工四角 / 旋转 / 裁剪 / 重置 / 版本历史**：未开始。
+
 ### 13.1 与既有第 5 步的关系
 
 第 5 步「批量与重复导入」的去重口径已明确为：**只去重文件哈希完全一致的文件**。
