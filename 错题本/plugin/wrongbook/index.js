@@ -27,6 +27,7 @@ import { ArchiveError } from './archive-store.js'
 import { ImportError, ImportService, importError } from './import-service.js'
 import { PageError, PageService } from './page-service.js'
 import { StandardizeError, StandardizeService } from './standardize-service.js'
+import { StandardizeScheduler } from './standardize-scheduler.js'
 
 // 重新导出 Config：Cordis 在激活插件时读取 index.js 的 `Config` 校验 config 行，
 // 而 schema 的单一真源在 config.js（模块分工要求）。这里只做转发，不复制定义。
@@ -154,6 +155,10 @@ export async function apply(ctx, rawConfig) {
     originalsRoot: config.originals_root,
     uploadMaxBytes: config.upload_max_bytes,
     identifyTimeoutMs: config.identify_timeout_ms,
+    // 与 StandardizeService 用同一个超时值：captureSelect 的「活跃/陈旧 generating」
+    // 判定必须与调度器/服务同源，否则同一行在列表里显示 generating、
+    // 在调度器眼里已经死了。
+    standardizeTimeoutMs: config.standardize_timeout_ms,
     log,
   })
 
@@ -188,6 +193,38 @@ export async function apply(ctx, rawConfig) {
     identifyTimeoutMs: config.identify_timeout_ms,
     log,
   })
+
+  // ---- 后台标准化调度器（6B）------------------------------------------
+  //
+  // 装配顺序刻意是「服务 → 调度器 → 回挂到导入服务」：
+  //   · 调度器只依赖 StandardizeService（单向依赖，服务不知道调度器存在）；
+  //   · ImportService 用 setter 接收调度器，于是两个服务之间没有构造期循环。
+  //
+  // dispose 必须**立刻**注册：apply() 后面还有 ctx.provide 与十余条路由注册，
+  // 任何一步抛错都会让 apply() 失败，而那时池子与调度器都已经建好了。
+  const standardizeScheduler = new StandardizeScheduler({
+    standardizeService,
+    log,
+  })
+  ctx.effect(() => () => standardizeScheduler.dispose())
+  importService.setStandardizeScheduler(standardizeScheduler)
+
+  // ---- 启动恢复（决定②）-----------------------------------------------
+  //
+  // 放在**注册服务与路由之前**：扫描失败/耗时都不该让「页面能用」这件事等着，
+  // 所以先做扫描、再暴露路由 —— 反过来的话，路由先可用、扫描再失败，用户
+  // 会在页面上看到一个半启动状态。
+  //
+  // 只扫描「最新版本有陈旧 generating、且同 Capture 没有任何完整 ready」的
+  // 记录并入队，**不等待它们跑完**：启动路径上任何长任务都会拖慢整个 profile。
+  //
+  // recoverOnStart 内部已经把所有异常收敛成日志，所以这里不需要 try/catch：
+  // 扫描失败（例如库还没起来）绝不能阻止插件启动，否则「一次查询抖动」
+  // 会放大成「整个错题本页面起不来」。
+  const recovery = await standardizeScheduler.recoverOnStart()
+  if (recovery.scanned > 0 || recovery.failed > 0) {
+    log.info('启动恢复完成：扫描 %d、入队 %d、失败 %d', recovery.scanned, recovery.enqueued, recovery.failed)
+  }
 
   // 把业务服务挂到 ctx 上，供同进程的其他 Host 插件/工具调用。
   // ctx.provide 返回 disposer，必须用 ctx.effect 持有，插件卸载时才会撤销。

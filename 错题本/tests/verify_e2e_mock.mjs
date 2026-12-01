@@ -115,7 +115,12 @@ function createMock({ seed = [], faults = {} } = {}) {
     })
   }
 
-  /** captureSelect 的投影：分类名由 original_path 前两段 join 出来（左连接语义）。 */
+  /**
+   * captureSelect 的投影：分类名由 original_path 前两段 join 出来（左连接语义）。
+   *
+   * 标准化列固定为 NULL（status 'none'）：这个 mock 没有 page_transforms /
+   * image_assets，任何「已标准化」的投影都会是伪造的。
+   */
   function project(row) {
     const [subjectDir, termDir] = String(row.original_path).split('/')
     const subject = SUBJECT_BY_DIR.get(subjectDir)
@@ -137,6 +142,12 @@ function createMock({ seed = [], faults = {} } = {}) {
       subject_display_name: subject ? subject.display_name : null,
       term_code: term ? term.code : null,
       term_display_name: term ? term.display_name : null,
+      transform_id: null,
+      transform_version: null,
+      standardization_status: null,
+      standardization_last_error: null,
+      standardized_asset: null,
+      thumbnail_asset: null,
     }
   }
 

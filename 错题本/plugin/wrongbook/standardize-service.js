@@ -24,7 +24,7 @@
 //   · 原件只读：处理前后 SHA-256 / 字节数 / mtime 必须完全一致；
 //   · ready 是终态：重做永远新增版本，绝不 UPDATE 旧版本的 asset；
 //   · needs_review 时绝不写 ready（哪怕两张图都生成成功）；
-//   · pages.status 保持原值：标准化成功不得把页面设成 organized；
+//   · pages.status 保持原值：标准化成功不得改写页面状态；
 //   · 数据里只存 POSIX 相对路径，绝不存绝对路径；读取时 lexical + realpath 双重校验。
 
 import { createHash, randomUUID } from 'node:crypto'
@@ -463,6 +463,29 @@ export class StandardizeService {
   }
 
   /**
+   * 判断一次「失败」到底是技术失败，还是**待复核**（低置信度）。
+   *
+   * 数据层没有第三态：DDL 只有 generating/ready/failed。所以「待复核」被编码成
+   * 两个 asset 都 failed、且两条 last_error 都以 `NEEDS_REVIEW:` 开头
+   * （markJobNeedsReview 写入的口径）。
+   *
+   * 为什么必须两条都满足：只有一条带前缀说明发布中途出了问题，那是真正的
+   * 技术失败，把它显示成「待复核」会让用户去做一次不可能有用的人工确认。
+   *
+   * @param {any[]} assets asset 行
+   * @returns {boolean} 恰好两条 failed 且都带待复核前缀才 true
+   */
+  isNeedsReview(assets) {
+    if (!Array.isArray(assets) || assets.length !== 2) return false
+    return assets.every(
+      (asset) =>
+        asset.status === 'failed' &&
+        typeof asset.last_error === 'string' &&
+        asset.last_error.startsWith('NEEDS_REVIEW:'),
+    )
+  }
+
+  /**
    * 判断一个 transform 是否有**陈旧** generating（此前崩溃留下的死行）。
    *
    * @param {any[]} assets asset 行
@@ -565,14 +588,98 @@ export class StandardizeService {
       job: {
         // 陈旧 generating 视为失败：它背后没有任何活着的进程会再来推进，
         // 继续显示「生成中」只会让 UI 无限转圈且不给用户 force 的入口。
+        //
+        // 判定顺序是「ready → generating → needs_review → failed」：
+        //   · ready 必须最先，因为它是终态且是唯一可用的结果；
+        //   · needs_review 排在 failed 之前，否则低置信度会被当成技术失败，
+        //     用户就看不到「需要人工确认四角」这个真实原因。
         status: this.isTransformReady(assets)
           ? 'ready'
           : this.hasActiveJob(assets)
             ? 'generating'
-            : 'failed',
+            : this.isNeedsReview(assets)
+              ? 'needs_review'
+              : 'failed',
         transformId: transform.id,
         version: transform.version,
       },
+    }
+  }
+
+  /**
+   * 启动恢复候选：宿主重启后应该自动重跑的那些 Capture（决定②）。
+   *
+   * 候选必须**同时**满足（缺一不可，每一条都对应一类误判）：
+   *   1. Capture 本身可处理：`status='registered'` 且已挂页 —— 否则
+   *      startStandardize 会直接 CAPTURE_NOT_READY，排进去只是白跑；
+   *   2. 它的**最新** transform 上至少有一条陈旧的 generating —— 最新的
+   *      已经是 ready/failed/needs_review 时，重跑会覆盖一个有效的终态决定；
+   *   3. 同 transform 上**没有**活跃 generating —— 否则那个任务可能还活着，
+   *      把它判死会与仍在写盘的进程打架；
+   *   4. 同 Capture 的**任何**历史版本都没有「完整 ready」（standardized 与
+   *      thumbnail 同时 ready）—— 有旧 ready 时按 DESIGN 不该回退显示旧图，
+   *      但也不该再自动重跑：那属于「用户点了重做」的场景，不是崩溃恢复。
+   *
+   * 第 4 条刻意用「任意历史版本」，而不是「最新版本」：本函数只负责找出
+   * 「一次都没成功过、且被判死的任务」；历史上有过成品说明这条链路本身
+   * 是通的，剩下的只是这一次失败，交给用户决定。
+   *
+   * SQL 只做 SELECT：回收与新建版本必须发生在 startStandardize 的预约事务里
+   * （否则两次事务之间再崩溃一次，就永远扫不到这条记录了）。
+   *
+   * @param {{ limit?: number }} [options] 候选上限
+   * @returns {Promise<string[]>} capture id，按 created_at / id 升序
+   */
+  async listStaleRecoveryCandidates({ limit = 100 } = {}) {
+    const safeLimit = clampLimit(limit)
+    const timeoutMs = this.staleTimeoutMs()
+    try {
+      const result = await this.pool.query(
+        `select c.id
+           from ${this.schema}.captures c
+           cross join lateral (
+             select pt.id, pt.version
+               from ${this.schema}.page_transforms pt
+              where pt.source_capture_id = c.id
+              order by pt.version desc, pt.created_at desc
+              limit 1
+           ) latest
+          where c.status = 'registered'
+            and c.page_id is not null
+            and exists (
+              select 1
+                from ${this.schema}.image_assets stale
+               where stale.transform_id = latest.id
+                 and stale.status = 'generating'
+                 and stale.updated_at < now() - ($1::bigint * interval '1 millisecond')
+            )
+            and not exists (
+              select 1
+                from ${this.schema}.image_assets active
+               where active.transform_id = latest.id
+                 and active.status = 'generating'
+                 and active.updated_at >= now() - ($1::bigint * interval '1 millisecond')
+            )
+            and not exists (
+              select 1
+                from ${this.schema}.page_transforms old
+                join ${this.schema}.image_assets standardized
+                  on standardized.transform_id = old.id
+                 and standardized.kind = 'standardized'
+                 and standardized.status = 'ready'
+                join ${this.schema}.image_assets thumbnail
+                  on thumbnail.transform_id = old.id
+                 and thumbnail.kind = 'thumbnail'
+                 and thumbnail.status = 'ready'
+               where old.source_capture_id = c.id
+            )
+          order by c.created_at asc, c.id asc
+          limit $2`,
+        [timeoutMs, safeLimit],
+      )
+      return result.rows.map((row) => row.id)
+    } catch (error) {
+      throw this.translateDatabaseError(error, '扫描陈旧标准化任务')
     }
   }
 

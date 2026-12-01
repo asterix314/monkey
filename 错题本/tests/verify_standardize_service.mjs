@@ -969,6 +969,63 @@ try {
       transform?.operations_json?.quality?.decision === 'needs_review',
       String(transform?.operations_json?.quality?.decision),
     )
+
+    // ---- 6B：getStatus 必须把 needs_review 与普通 failed 分开 -------------
+    //
+    // 数据层只有 generating/ready/failed 三态，「待复核」靠两个 asset 的
+    // `NEEDS_REVIEW:` 前缀编码。如果 getStatus 不认这个前缀，低置信度结果
+    // 会显示成「标准化失败」，用户就永远看不到「需要人工确认四角」这个原因。
+    const status = await service.getStatus({ captureId: capture.id })
+    check(
+      '6B：getStatus 对 NEEDS_REVIEW 返回 job.status=needs_review',
+      status.job.status === 'needs_review',
+      String(status.job.status),
+    )
+    check(
+      '6B：isNeedsReview 认「恰两条 failed + 都带前缀」',
+      service.isNeedsReview([
+        { status: 'failed', last_error: 'NEEDS_REVIEW:LOW_CONFIDENCE' },
+        { status: 'failed', last_error: 'NEEDS_REVIEW:LOW_CONFIDENCE' },
+      ]) === true,
+    )
+    check(
+      '6B：isNeedsReview 不认只有一条带前缀（那是真技术失败）',
+      service.isNeedsReview([
+        { status: 'failed', last_error: 'NEEDS_REVIEW:LOW_CONFIDENCE' },
+        { status: 'failed', last_error: 'PROCESS_FAILED: boom' },
+      ]) === false,
+    )
+    check(
+      '6B：isNeedsReview 不认只有一条 asset',
+      service.isNeedsReview([{ status: 'failed', last_error: 'NEEDS_REVIEW:X' }]) === false,
+    )
+  }
+
+  // -------------------------------------------------------------------------
+  // 4b. 6B：普通 failed 与陈旧 generating 的 getStatus 口径
+  // -------------------------------------------------------------------------
+  {
+    processedRoot = freshProcessedRoot()
+    const capture = makeCapture({ id: 'aaaaaaaa-aaaa-4aaa-8aaa-0000000000f1', relativePath: '数学/一年级上/plainfail.jpg' })
+    const mockDb = createMockDb({ captures: [capture] })
+    const service = makeService(mockDb)
+
+    let caught = null
+    try {
+      await service.startStandardize(
+        { captureId: capture.id, mode: 'auto' },
+        { runTask: fakeRunner({ failWith: new PythonTaskError(RUNNER_ERROR_CODES.PROCESS_FAILED, '处理失败') }) },
+      )
+    } catch (error) {
+      caught = error
+    }
+    check('（前置）普通技术失败会抛错', caught !== null, String(caught))
+    const plainStatus = await service.getStatus({ captureId: capture.id })
+    check(
+      '6B：普通 failed 仍是 job.status=failed（不被误判成 needs_review）',
+      plainStatus.job.status === 'failed',
+      String(plainStatus.job.status),
+    )
   }
 
   // -------------------------------------------------------------------------

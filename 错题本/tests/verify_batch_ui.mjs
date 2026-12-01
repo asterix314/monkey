@@ -35,6 +35,18 @@ function check(name, ok, detail = '') {
  */
 function createFakeReact() {
   let stateSlots = []
+  /**
+   * 槽位名称表。
+   *
+   * 为什么需要它：主组件的 useState 顺序就是测试的隐式契约，一旦实现里
+   * 中间插了一个新 state，所有 `states[12]` 这类字面量索引会整体错位，
+   * 而且**错位后往往仍然能跑**（只是断言意义变了）。给每个槽位起名之后，
+   * 测试用 `makeMainStates({batchResults: [...]})` 构造，索引由名称求出。
+   *
+   * 这个清单必须与 WrongbookPage 里 useState 的**声明顺序**一致；
+   * 不一致时 createFakeReact 的 __assertSlots 会直接把差异报出来。
+   */
+  const SLOT_NAMES = MAIN_STATE_SLOT_ORDER
   let stateCursor = 0
   let otherCursor = 0
   /** 每次 useState setter 的写入历史：`{index, value}`。用于验证「逐文件增量更新」。 */
@@ -82,7 +94,137 @@ function createFakeReact() {
     __history() {
       return history.slice()
     },
+    /** 槽位名 → 下标（未知名称直接抛错，防止拼写错静默通过）。 */
+    __slot(name) {
+      const index = SLOT_NAMES.indexOf(name)
+      if (index < 0) throw new Error(`未知的 state 槽位名：${name}`)
+      return index
+    },
+    /** 槽位名清单（供断言与调试打印）。 */
+    __slotNames() {
+      return SLOT_NAMES.slice()
+    },
+    /**
+     * 最近一次渲染里**实现实际消耗**的 useState 槽位数。
+     *
+     * 存在的理由：`__slotNames().length` 是**清单自己**的长度，拿它跟自身比较
+     * 恒真，那种「交叉检查」什么也没守住。要证明清单没和实现漂移，必须取
+     * 渲染时真正前进过的 cursor。读取后清零，避免多次渲染叠加。
+     */
+    __stateCount() {
+      const count = stateCursor
+      stateCursor = 0
+      return count
+    },
+    /**
+     * 断言主组件实际声明的 useState 数量与顺序与清单一致。
+     *
+     * 只比数量不够：数量相同但顺序换了，按名取到的仍是错的槽位。
+     * 这里用「渲染一次后 cursor 前进的次数」做代理 —— 若实现多/少一个 state，
+     * 数量断言会直接红。
+     */
+    __assertSlots(declaredCount) {
+      if (declaredCount !== SLOT_NAMES.length) {
+        throw new Error(
+          `state 槽位清单与实现不一致：清单 ${SLOT_NAMES.length} 个，实现声明 ${declaredCount} 个`,
+        )
+      }
+    },
   }
+}
+
+/**
+ * 主组件 useState 的**唯一顺序定义**（与 client.js 里 WrongbookPage 的
+ * useState 声明顺序逐项对应）。
+ *
+ * 维护方式：实现里新增 state 一律**追加在末尾**，然后在这个数组末尾补名字。
+ * 测试里不允许再出现 `states[13]` 这类数字字面量。
+ */
+const MAIN_STATE_SLOT_ORDER = [
+  'health', 'healthError', 'loadingHealth',
+  'dict', 'dictError', 'loadingDict',
+  'subjectCode', 'termCode', 'importing',
+  'importStatus', 'importResult',
+  'selected', 'batchProgress', 'batchResults', 'batchNotice',
+  'captures', 'capturesError', 'loadingCaptures',
+  'pendingItems', 'pendingError', 'loadingPending',
+  'pendingCaptureId',
+  'candidateItems', 'candidateError', 'loadingCandidates',
+  'galleryItems', 'galleryError', 'loadingGallery',
+  'filterSubject', 'filterTerm', 'filterKeyword', 'pageQuery',
+  'selectedPageId',
+  'groupBusy', 'groupNotice',
+  // ---- 6B 新增（一律追加在末尾）----
+  'expandedPageIds', 'pageDetails', 'pageDetailErrors',
+  'viewer', 'pollNotice', 'awaitingStandardization',
+  'viewerComponent', 'pageDetailLoading', 'tickSeq',
+  'imageUtilsVersion',
+]
+
+/**
+ * 按**名称**构造主组件的完整 state 数组。
+ *
+ * 未列出的槽位用该名称的默认值填充（与 client.js 里 useState 初值一致）。
+ * 这样新加 state 不会影响任何既有用例 —— 它们只要不写这个字段即可。
+ */
+const MAIN_STATE_DEFAULTS = {
+  health: null,
+  healthError: null,
+  loadingHealth: false,
+  dict: null,
+  dictError: null,
+  loadingDict: false,
+  subjectCode: '',
+  termCode: '',
+  importing: false,
+  importStatus: null,
+  importResult: null,
+  selected: [],
+  batchProgress: null,
+  batchResults: [],
+  batchNotice: null,
+  captures: null,
+  capturesError: null,
+  loadingCaptures: false,
+  pendingItems: null,
+  pendingError: null,
+  loadingPending: false,
+  pendingCaptureId: null,
+  candidateItems: null,
+  candidateError: null,
+  loadingCandidates: false,
+  galleryItems: null,
+  galleryError: null,
+  loadingGallery: false,
+  filterSubject: '',
+  filterTerm: '',
+  filterKeyword: '',
+  pageQuery: { subject_code: '', term_code: '', q: '' },
+  selectedPageId: null,
+  groupBusy: null,
+  groupNotice: null,
+  expandedPageIds: [],
+  pageDetails: {},
+  pageDetailErrors: {},
+  viewer: null,
+  pollNotice: null,
+  awaitingStandardization: null,
+  viewerComponent: null,
+  pageDetailLoading: {},
+  tickSeq: 0,
+  imageUtilsVersion: 0,
+}
+
+/**
+ * 造一组 state。
+ *
+ * @param {object} overrides 要覆盖的槽位（按名）
+ * @returns {any[]} 与 useState 顺序对齐的数组
+ */
+function makeMainStates(overrides = {}) {
+  return MAIN_STATE_SLOT_ORDER.map((name) =>
+    Object.prototype.hasOwnProperty.call(overrides, name) ? overrides[name] : MAIN_STATE_DEFAULTS[name],
+  )
 }
 
 /** 收集所有 <button> 的可见文本（用来数「重试」「移除」这类按钮）。 */
@@ -174,7 +316,7 @@ function render(states) {
 
 // ---- 1. 初始状态：没有选文件，批量入口存在但不可点 -------------------
 {
-  const text = render([null, null, false, null, null, false, 'math', 'g1t1', false, null, null, [], null, [], null, null, null, false])
+  const text = render(makeMainStates({ subjectCode: 'math', termCode: 'g1t1' }))
   check('初始渲染含「导入图片」卡片标题', text.includes('导入图片'), text.slice(0, 120))
   check('文件选择器标注可多选', text.includes('图片文件（可多选）'))
   check('初始渲染说明批量是串行上传', text.includes('批量时逐个串行上传'))
@@ -188,11 +330,11 @@ function render(states) {
     { name: 'b.jpg', size: 2 * 1024 * 1024 },
     { name: 'c.jpg', size: 3000 },
   ]
-  const text = render([null, null, false, null, null, false, 'math', 'g1t1', false, null, null, files, null, [], null, null, null, false])
+  const text = render(makeMainStates({ subjectCode: 'math', termCode: 'g1t1', selected: files }))
   check('队列显示全部 3 个文件名', text.includes('a.jpg') && text.includes('b.jpg') && text.includes('c.jpg'))
   check('队列显示文件大小（人类可读）', text.includes('2.00 MB') && text.includes('1.0 KB'), text.slice(0, 400))
   check('每个队列项有「移除」按钮（按钮数 = 3）',
-    buttonsOf(renderNodes([null, null, false, null, null, false, 'math', 'g1t1', false, null, null, files, null, [], null, null, null, false]))
+    buttonsOf(renderNodes(makeMainStates({ subjectCode: 'math', termCode: 'g1t1', selected: files })))
       .filter((label) => label === '移除').length === 3)
   check('按钮文案反映数量（批量导入 3 个）', text.includes('批量导入 3 个'))
 }
@@ -200,62 +342,43 @@ function render(states) {
 // ---- 3. 进行中：第 N/M 个 + 文件名 + 取消 -------------------------------
 {
   const files = [{ name: 'a.jpg', size: 1 }, { name: 'b.jpg', size: 1 }, { name: 'c.jpg', size: 1 }]
-  const text = render([
-    null, null, false,
-    null, null, false,
-    'math', 'g1t1',
-    true,                                  // importing
-    { kind: 'pending', text: '共 3 个文件，正在逐个导入 …' },
-    null,
-    files,
-    { index: 2, total: 3, filename: 'b.jpg', phase: 'start', done: 1 },
-    [{ index: 1, filename: 'a.jpg', outcome: 'imported', capture: {} }],
-    null,
-    null, null, false,
-  ])
+  const text = render(makeMainStates({
+    subjectCode: 'math', termCode: 'g1t1',
+    importing: true,
+    importStatus: { kind: 'pending', text: '共 3 个文件，正在逐个导入 …' },
+    selected: files,
+    batchProgress: { index: 2, total: 3, filename: 'b.jpg', phase: 'start', done: 1 },
+    batchResults: [{ index: 1, filename: 'a.jpg', outcome: 'imported', capture: {} }],
+  }))
   check('进度文案是「第 2/3 个，正在处理 b.jpg」', text.includes('第 2/3 个，正在处理 b.jpg'), text.slice(0, 300))
   check('进行中显示「取消剩余」', text.includes('取消剩余'))
   check('按钮显示 1/3 进度', text.includes('导入中 1/3'))
 }
 
+/**
+ * 「一批完成后」的完整 state（第 4 节三个断言共用）。
+ *
+ * 用命名构造而不是一个 20 个 null 的数组：既有用例只声明自己关心的字段，
+ * 新加 state 不会让它们整体错位。
+ */
+const MAIN_STATES_AFTER_BATCH = makeMainStates({
+  subjectCode: 'math',
+  termCode: 'g1t1',
+  importStatus: { kind: 'error', text: '完成 3 个：成功 1、重复 1、失败 1。失败的文件可以单独重试。' },
+  selected: [{ name: 'c.jpg', size: 1 }],
+  batchResults: [
+    { index: 1, filename: 'a.jpg', outcome: 'imported', capture: {} },
+    { index: 2, filename: 'b.jpg', outcome: 'duplicate', capture: {} },
+    { index: 3, filename: 'c.jpg', outcome: 'failed', error: { code: 'UNSUPPORTED_MEDIA_TYPE', message: '不支持的图片格式：GIF' } },
+  ],
+})
+
 // ---- 4. 完成：三态徽标 + 汇总 + 失败重试 ------------------------------
 {
-  const text = render([
-    null, null, false,
-    null, null, false,
-    'math', 'g1t1',
-    false,
-    { kind: 'error', text: '完成 3 个：成功 1、重复 1、失败 1。失败的文件可以单独重试。' },
-    null,
-    [{ name: 'c.jpg', size: 1 }],
-    null,
-    [
-      { index: 1, filename: 'a.jpg', outcome: 'imported', capture: {} },
-      { index: 2, filename: 'b.jpg', outcome: 'duplicate', capture: {} },
-      { index: 3, filename: 'c.jpg', outcome: 'failed', error: { code: 'UNSUPPORTED_MEDIA_TYPE', message: '不支持的图片格式：GIF' } },
-    ],
-    null,
-    null, null, false,
-  ])
+  const text = render(MAIN_STATES_AFTER_BATCH)
   // 三态断言必须落在**徽标元素**上（理由见 badgesOf 的注释）：
   // 页面说明文字里也含这些词，用整页文本断言等于没测。
-  const badges = badgesOf(renderNodes([
-    null, null, false,
-    null, null, false,
-    'math', 'g1t1',
-    false,
-    { kind: 'error', text: '完成 3 个：成功 1、重复 1、失败 1。失败的文件可以单独重试。' },
-    null,
-    [{ name: 'c.jpg', size: 1 }],
-    null,
-    [
-      { index: 1, filename: 'a.jpg', outcome: 'imported', capture: {} },
-      { index: 2, filename: 'b.jpg', outcome: 'duplicate', capture: {} },
-      { index: 3, filename: 'c.jpg', outcome: 'failed', error: { code: 'UNSUPPORTED_MEDIA_TYPE', message: '不支持的图片格式：GIF' } },
-    ],
-    null,
-    null, null, false,
-  ]))
+  const badges = badgesOf(renderNodes(MAIN_STATES_AFTER_BATCH))
   check('徽标恰好三个（每条结果一个）', badges.length === 3, JSON.stringify(badges))
   check('新导入条目显示「新导入」', badges.includes('新导入'), JSON.stringify(badges))
   check('重复条目显示「已存在（未复制）」', badges.includes('已存在（未复制）'), JSON.stringify(badges))
@@ -268,23 +391,7 @@ function render(states) {
   check('失败条目显示原因与错误码',
     text.includes('不支持的图片格式：GIF') && text.includes('UNSUPPORTED_MEDIA_TYPE'))
   // 数按钮而不是数字符串：汇总文案里也出现了「重试」一词
-  const buttons = buttonsOf(renderNodes([
-    null, null, false,
-    null, null, false,
-    'math', 'g1t1',
-    false,
-    { kind: 'error', text: '完成 3 个：成功 1、重复 1、失败 1。失败的文件可以单独重试。' },
-    null,
-    [{ name: 'c.jpg', size: 1 }],
-    null,
-    [
-      { index: 1, filename: 'a.jpg', outcome: 'imported', capture: {} },
-      { index: 2, filename: 'b.jpg', outcome: 'duplicate', capture: {} },
-      { index: 3, filename: 'c.jpg', outcome: 'failed', error: { code: 'UNSUPPORTED_MEDIA_TYPE', message: '不支持的图片格式：GIF' } },
-    ],
-    null,
-    null, null, false,
-  ]))
+  const buttons = buttonsOf(renderNodes(MAIN_STATES_AFTER_BATCH))
   check('只有失败的那一条有「重试」按钮（按钮数 = 1）',
     buttons.filter((label) => label === '重试').length === 1,
     JSON.stringify(buttons))
@@ -294,19 +401,12 @@ function render(states) {
 
 // ---- 5. 取消后：保留已完成的结果，提示不撤销 -------------------------
 {
-  const text = render([
-    null, null, false,
-    null, null, false,
-    'math', 'g1t1',
-    false,
-    null,
-    null,
-    [{ name: 'b.jpg', size: 1 }],
-    null,
-    [{ index: 1, filename: 'a.jpg', outcome: 'imported', capture: {} }],
-    { kind: 'warn', text: '已取消。已完成 1/3 个（成功 1、重复 0、失败 0），已导入的不会撤销。' },
-    null, null, false,
-  ])
+  const text = render(makeMainStates({
+    subjectCode: 'math', termCode: 'g1t1',
+    selected: [{ name: 'b.jpg', size: 1 }],
+    batchResults: [{ index: 1, filename: 'a.jpg', outcome: 'imported', capture: {} }],
+    batchNotice: { kind: 'warn', text: '已取消。已完成 1/3 个（成功 1、重复 0、失败 0），已导入的不会撤销。' },
+  }))
   check('取消提示明确「已导入的不会撤销」', text.includes('已导入的不会撤销'))
   check('取消后已完成的条目仍然列出', text.includes('a.jpg'))
   check('取消后不显示进度条（已停止）', !text.includes('正在处理'))
@@ -349,9 +449,15 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 5))
 function makeObservingFetch({ failAt = 0 } = {}) {
   const stat = { order: [], maxInFlight: 0, inFlight: 0, uploads: 0, captureReads: 0 }
   async function observingFetch(url) {
-    // 图库刷新走 GET /captures，不属于「上传」，单独计数以免干扰串行断言
-    if (String(url).includes('/captures')) {
+    // 列表/详情刷新走 GET /captures、/pages、/pages/detail，不属于「上传」，
+    // 单独计数以免干扰串行断言。漏掉任何一个都会让「上传次数」虚高，
+    // 而那正是本节要断言的数字。
+    const target = String(url)
+    if (target.includes('/captures') || target.includes('/pages')) {
       stat.captureReads += 1
+      if (target.includes('/pages/detail')) {
+        return { ok: true, json: async () => ({ ok: true, page: {}, preferredCaptureId: null, captures: [] }) }
+      }
       return { ok: true, json: async () => ({ ok: true, items: [] }) }
     }
     stat.uploads += 1
@@ -382,19 +488,7 @@ function makeObservingFetch({ failAt = 0 } = {}) {
 
 /** 渲染出「已选 3 个文件」的导入卡片，并返回主按钮的 onClick。 */
 function renderImportButton(files) {
-  const states = [
-    null, null, false,      // health / healthError / loadingHealth
-    null, null, false,      // dict / dictError / loadingDict
-    'math', 'g1t1',         // subjectCode / termCode
-    false,                  // importing
-    null,                   // importStatus
-    null,                   // importResult
-    files,                  // selected
-    null,                   // batchProgress
-    [],                     // batchResults
-    null,                   // batchNotice
-    null, null, false,      // captures / capturesError / loadingCaptures
-  ]
+  const states = makeMainStates({ subjectCode: 'math', termCode: 'g1t1', selected: files })
   const nodes = renderNodes(states)
   const button = findByClass(nodes, 'wb-btn-primary')
   return button === null ? null : button.props.onClick
@@ -532,11 +626,15 @@ const UPLOAD_MAX_BYTES = 33554432
   const resultsLengthAtEachStart = []
   const stat = { uploads: 0 }
 
-  /** batchResults 在 WrongbookPage 的 useState 顺序里的下标（见文件头 hook 顺序）。 */
-  const BATCH_RESULTS_SLOT = 13
+  /** batchResults 的下标由槽位名求出，不再写数字字面量。 */
+  const BATCH_RESULTS_SLOT = React.__slot('batchResults')
 
   async function observingFetch(url) {
-    if (String(url).includes('/captures')) {
+    const target = String(url)
+    if (target.includes('/captures') || target.includes('/pages')) {
+      if (target.includes('/pages/detail')) {
+        return { ok: true, json: async () => ({ ok: true, page: {}, preferredCaptureId: null, captures: [] }) }
+      }
       return { ok: true, json: async () => ({ ok: true, items: [] }) }
     }
     stat.uploads += 1
@@ -581,19 +679,15 @@ const UPLOAD_MAX_BYTES = 33554432
 {
   // 导入中：两个下拉框必须禁用（否则同一批会被拆到不同科目目录）
   const files = [{ name: 'a.jpg', size: 10 }]
-  const nodes = renderNodes([
-    null, null, false,
-    { subjects: [{ code: 'math', display_name: '数学' }], terms: [{ code: 'g1t1', display_name: '一年级上' }] },
-    null, false,
-    'math', 'g1t1',
-    true,                                   // importing = true
-    { kind: 'pending', text: '正在上传并校验 …' },
-    null,
-    files,
-    { index: 1, total: 1, filename: 'a.jpg', phase: 'start', done: 0 },
-    [], null,
-    null, null, false,
-  ])
+  const nodes = renderNodes(makeMainStates({
+    dict: { subjects: [{ code: 'math', display_name: '数学' }], terms: [{ code: 'g1t1', display_name: '一年级上' }] },
+    subjectCode: 'math',
+    termCode: 'g1t1',
+    importing: true,
+    importStatus: { kind: 'pending', text: '正在上传并校验 …' },
+    selected: files,
+    batchProgress: { index: 1, total: 1, filename: 'a.jpg', phase: 'start', done: 0 },
+  }))
   const selects = []
   ;(function collect(node) {
     if (node === null || node === undefined || typeof node !== 'object') return
@@ -631,8 +725,12 @@ const UPLOAD_MAX_BYTES = 33554432
   const boom = makeObservingFetch({ failAt: 1 })
   // 让第 1、2 个都失败：把 failAt 逻辑扩展为「全失败」
   const failingFetch = async (url) => {
-    if (String(url).includes('/captures')) {
+    const target = String(url)
+    if (target.includes('/captures') || target.includes('/pages')) {
       boom.stat.captureReads += 1
+      if (target.includes('/pages/detail')) {
+        return { ok: true, json: async () => ({ ok: true, page: {}, preferredCaptureId: null, captures: [] }) }
+      }
       return { ok: true, json: async () => ({ ok: true, items: [] }) }
     }
     boom.stat.uploads += 1
@@ -651,6 +749,151 @@ const UPLOAD_MAX_BYTES = 33554432
     sandbox.fetch = original
   }
   check('全部失败时不刷新图库（没有新图可看）', boom.stat.captureReads === 0, `(${boom.stat.captureReads})`)
+}
+
+// ---- 10. 6B：槽位清单与实现一致 + 标准化等待标记 ---------------
+//
+// 「用名称取槽位」只有在清单与实现顺序一致时才成立。这里渲染一次，
+// 让 useState 把 cursor 走到末尾，再用声明数量做交叉检查。
+{
+  let declared = null
+  try {
+    React.__beginRender()
+    React.__setStates(makeMainStates())
+    React.__beginRender()
+    MainComponent()
+    // 取实现真正消耗的槽位数，而不是清单自己的长度——
+    // 后者与自身比较恒真，守不住任何漂移。
+    declared = React.__stateCount()
+  } catch (error) {
+    check('主组件能用默认 state 渲染（槽位清单可用）', false, String(error && error.message))
+  }
+  check(
+    'state 槽位清单与实现声明的数量一致',
+    declared === React.__slotNames().length && declared > 0,
+    `实现声明 ${declared} 个，清单 ${React.__slotNames().length} 个`,
+  )
+  check(
+    '槽位名不重复（重复会让按名取槽位产生歧义）',
+    new Set(React.__slotNames()).size === React.__slotNames().length,
+    JSON.stringify(React.__slotNames()),
+  )
+  check(
+    'batchResults 槽位可由名字求出（不再依赖数字字面量）',
+    React.__slot('batchResults') === React.__slotNames().indexOf('batchResults'),
+  )
+  check(
+    '6B 新增槽位都在清单里',
+    ['expandedPageIds', 'pageDetails', 'pageDetailErrors', 'viewer', 'pollNotice', 'awaitingStandardization'].every(
+      (name) => React.__slotNames().includes(name),
+    ),
+    JSON.stringify(React.__slotNames()),
+  )
+}
+
+{
+  // 刚导入成功（imported）→ 启动短暂标准化等待；全失败 → 不等待
+  const files = [{ name: 'a.jpg', size: 10 }]
+  const original = sandbox.fetch
+  const reads = { count: 0 }
+  const okFetch = async (url) => {
+    const target = String(url)
+    if (target.includes('/captures') || target.includes('/pages')) {
+      reads.count += 1
+      if (target.includes('/pages/detail')) {
+        return { ok: true, json: async () => ({ ok: true, page: {}, preferredCaptureId: null, captures: [] }) }
+      }
+      return { ok: true, json: async () => ({ ok: true, items: [] }) }
+    }
+    await tick()
+    return { ok: true, json: async () => ({ ok: true, outcome: 'imported', capture: { id: 'cap-1', originalFilename: 'a.jpg' } }) }
+  }
+  sandbox.fetch = okFetch
+  try {
+    await renderImportButton(files)()
+  } finally {
+    sandbox.fetch = original
+  }
+  const writes = React.__history().filter((entry) => entry.index === React.__slot('awaitingStandardization'))
+  const last = writes.at(-1)?.value
+  check(
+    '导入成功后启动「等待后台标准化」标记（awaitingStandardization 非 null）',
+    last !== null && typeof last === 'object' && last.emptyRounds === 0,
+    JSON.stringify(last),
+  )
+  check(
+    '等待标记不是 Host 状态：它只存在于前端 state，不写 standardization.status',
+    !JSON.stringify(last ?? {}).includes('generating'),
+    JSON.stringify(last),
+  )
+}
+
+{
+  const files = [{ name: 'bad.jpg', size: 10 }]
+  const original = sandbox.fetch
+  const badFetch = async (url) => {
+    const target = String(url)
+    if (target.includes('/captures') || target.includes('/pages')) {
+      if (target.includes('/pages/detail')) {
+        return { ok: true, json: async () => ({ ok: true, page: {}, preferredCaptureId: null, captures: [] }) }
+      }
+      return { ok: true, json: async () => ({ ok: true, items: [] }) }
+    }
+    await tick()
+    return {
+      ok: false,
+      status: 422,
+      statusText: 'Unprocessable Entity',
+      json: async () => ({ ok: false, error: { code: 'IMAGE_PROBE_FAILED', message: '无法识别', retryable: false } }),
+    }
+  }
+  sandbox.fetch = badFetch
+  try {
+    await renderImportButton(files)()
+  } finally {
+    sandbox.fetch = original
+  }
+  const writes = React.__history().filter((entry) => entry.index === React.__slot('awaitingStandardization'))
+  check(
+    '全失败不启动标准化等待（没有东西需要后台处理）',
+    writes.length > 0 && writes.at(-1).value === null,
+    JSON.stringify(writes.map((entry) => entry.value)),
+  )
+}
+
+{
+  // 整个导入流程不得发出任何标准化 POST / GET
+  const files = [{ name: 'a.jpg', size: 10 }]
+  const original = sandbox.fetch
+  const urls = []
+  const recordingFetch = async (url, init) => {
+    urls.push({ url: String(url), method: (init && init.method) || 'GET' })
+    const target = String(url)
+    if (target.includes('/captures') || target.includes('/pages')) {
+      if (target.includes('/pages/detail')) {
+        return { ok: true, json: async () => ({ ok: true, page: {}, preferredCaptureId: null, captures: [] }) }
+      }
+      return { ok: true, json: async () => ({ ok: true, items: [] }) }
+    }
+    await tick()
+    return { ok: true, json: async () => ({ ok: true, outcome: 'imported', capture: { id: 'cap-1', originalFilename: 'a.jpg' } }) }
+  }
+  sandbox.fetch = recordingFetch
+  try {
+    await renderImportButton(files)()
+  } finally {
+    sandbox.fetch = original
+  }
+  check(
+    '导入 UI 不发出任何 /standardize 请求',
+    !urls.some((entry) => entry.url.includes('/standardize')),
+    JSON.stringify(urls.map((entry) => entry.url)),
+  )
+  check(
+    '整个导入流程没有 POST /standardize（触发必须走 Host 调度器）',
+    !urls.some((entry) => entry.method === 'POST' && entry.url.includes('/standardize')),
+    JSON.stringify(urls),
+  )
 }
 
 const failed = results.filter((entry) => !entry.ok)

@@ -71,22 +71,42 @@ function makeService(options = {}) {
         }
         return error
       },
-      presentCapture: (row) => ({
-        id: row.id,
-        sha256: row.sha256,
-        originalPath: row.original_path,
-        originalFilename: row.original_filename,
-        originalUrl: `/wrongbook/originals/${String(row.original_path).split('/').map(encodeURIComponent).join('/')}`,
-        mediaType: row.media_type,
-        byteSize: row.byte_size === null ? null : Number(row.byte_size),
-        width: row.width,
-        height: row.height,
-        status: row.status,
-        pageId: row.page_id ?? null,
-        subject: row.subject_code ? { code: row.subject_code, displayName: row.subject_display_name } : null,
-        term: row.term_code ? { code: row.term_code, displayName: row.term_display_name } : null,
-        createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
-      }),
+      presentCapture: (row) => {
+        const originalUrl = `/wrongbook/originals/${String(row.original_path).split('/').map(encodeURIComponent).join('/')}`
+        // 这个替身没有 page_transforms / image_assets，所以标准化状态只能是 none，
+        // displayImage 只能指向原件 —— 与真实 presentCapture 的口径一致。
+        const standardization = {
+          status: 'none',
+          transformId: null,
+          version: null,
+          lastError: null,
+          assets: { standardized: null, thumbnail: null },
+        }
+        return {
+          id: row.id,
+          sha256: row.sha256,
+          originalPath: row.original_path,
+          originalFilename: row.original_filename,
+          originalUrl,
+          mediaType: row.media_type,
+          byteSize: row.byte_size === null ? null : Number(row.byte_size),
+          width: row.width,
+          height: row.height,
+          status: row.status,
+          pageId: row.page_id ?? null,
+          subject: row.subject_code ? { code: row.subject_code, displayName: row.subject_display_name } : null,
+          term: row.term_code ? { code: row.term_code, displayName: row.term_display_name } : null,
+          createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
+          standardization,
+          displayImage: {
+            source: 'original',
+            url: originalUrl,
+            thumbnailUrl: originalUrl,
+            width: row.width === null || row.width === undefined ? null : Number(row.width),
+            height: row.height === null || row.height === undefined ? null : Number(row.height),
+          },
+        }
+      },
     },
     log: { warn() {}, info() {} },
   })

@@ -215,9 +215,9 @@ function isDatabaseUnavailable(error) {
  */
 export class ImportService {
   /**
-   * @param {{ pool: import('pg').Pool, schema: string, originalsRoot: string, uploadMaxBytes: number, identifyTimeoutMs: number, identifyCommand?: string, log?: any }} options
+   * @param {{ pool: import('pg').Pool, schema: string, originalsRoot: string, uploadMaxBytes: number, identifyTimeoutMs: number, identifyCommand?: string, log?: any, standardizeScheduler?: object|null, standardizeTimeoutMs?: number }} options
    */
-  constructor({ pool, schema, originalsRoot, uploadMaxBytes, identifyTimeoutMs, identifyCommand, log }) {
+  constructor({ pool, schema, originalsRoot, uploadMaxBytes, identifyTimeoutMs, identifyCommand, log, standardizeScheduler = null, standardizeTimeoutMs = 60000 }) {
     this.pool = pool
     this.schema = schema
     this.uploadMaxBytes = uploadMaxBytes
@@ -225,8 +225,70 @@ export class ImportService {
     this.identifyCommand = identifyCommand
     this.log = log
     this.store = new ArchiveStore({ root: originalsRoot })
+    // 后台标准化调度器是可选的：单文件导入/图库这些能力不依赖它，
+    // 没有它时 registerCapture 之后就只是「没有后台任务」，而不是报错。
+    // 用 setter 也能设置，是为了让 index.js 可以按「先建服务、后建调度器」
+    // 的顺序装配（调度器要拿 standardizeService，服务又要拿调度器）。
+    this.standardizeScheduler = standardizeScheduler
+    // 陈旧判定阈值：与 StandardizeService.staleTimeoutMs() 必须**同源**。
+    // 两处各写一个 60000 就会迟早分叉——一边认为任务已死、另一边还认为在跑。
+    this.standardizeTimeoutMs = standardizeTimeoutMs
     // 模板替换只做一次：schema 已在 config.js 过标识符白名单，拼接不会引入注入面
-    this.captureSelect = CAPTURE_SELECT_TEMPLATE.split('{SCHEMA}').join(schema)
+    this.captureSelect = CAPTURE_SELECT_TEMPLATE
+      .split('{SCHEMA}')
+      .join(schema)
+      .split('{STALE_TIMEOUT_MS}')
+      .join(String(Number(standardizeTimeoutMs) > 0 ? Number(standardizeTimeoutMs) : 60000))
+  }
+
+  /**
+   * 挂上后台标准化调度器（装配顺序见 index.js）。
+   *
+   * 做成 setter 而不是只靠构造函数参数：调度器需要 standardizeService，而
+   * standardizeService 的 sql/文件依赖与 ImportService 平级；index.js 里先建
+   * importService → standardizeService → scheduler 的顺序最自然。
+   *
+   * @param {object|null} scheduler StandardizeScheduler 实例
+   */
+  setStandardizeScheduler(scheduler) {
+    this.standardizeScheduler = scheduler ?? null
+  }
+
+  /**
+   * 登记成功后把这张 Capture 交给后台调度器（**不等待**它跑完）。
+   *
+   * 为什么放在 fetchById 之后、事务之外：
+   *   · 事务内排队会让「一次队列调度」参与导入事务的原子性，调度器一抖动就
+   *     回滚掉已经发布好的原件 —— 那是本末倒置；
+   *   · 必须等登记事务提交（FetchById 能读到 page_id）才排，否则
+   *     startStandardize 的预约事务会因为 page_id 还是 NULL 而报 CAPTURE_NOT_READY。
+   *
+   * 失败只记日志：标准化是「锦上添花」，它不该让 outcome 从 imported/duplicate
+   * 变成失败，更不该撤销归档（DESIGN 约束 11）。
+   *
+   * @param {string} captureId captures.id
+   */
+  scheduleStandardization(captureId) {
+    const scheduler = this.standardizeScheduler
+    if (scheduler === null || typeof scheduler?.enqueueCapture !== 'function') return
+    try {
+      // 必须挂 .catch：返回的 Promise 没有人 await，漏掉就会成为
+      // unhandledRejection（Node 默认会打警告、某些配置下直接退出进程）。
+      Promise.resolve(scheduler.enqueueCapture(captureId, { reason: 'import' })).catch((error) => {
+        this.log?.warn(
+          '后台标准化入队失败（capture %s）：%s',
+          captureId,
+          error instanceof Error ? error.message : String(error),
+        )
+      })
+    } catch (error) {
+      // 连 enqueueCapture 本身都同步抛错（装配错误）时同样不能影响导入
+      this.log?.warn(
+        '后台标准化入队异常（capture %s）：%s',
+        captureId,
+        error instanceof Error ? error.message : String(error),
+      )
+    }
   }
 
   /** 探测参数集中一处构造，避免两处 timeout 不一致。 */
@@ -449,6 +511,8 @@ export class ImportService {
         subjectId: subject.id,
         termId: term.id,
       })
+      // 登记事务已提交：现在才排后台标准化（不等待 Python，失败只记日志）
+      this.scheduleStandardization(inserted.id)
 
       return { outcome: 'imported', capture: this.presentCapture(capture) }
     } catch (error) {
@@ -729,6 +793,9 @@ export class ImportService {
           subjectId: classification.subjectId,
           termId: classification.termId,
         })
+        // 刚补挂上的页意味着这张照片第一次变得「可标准化」——这里也必须排一次，
+        // 否则这些历史遗留行要等用户手工触发才会生成派生图。
+        this.scheduleStandardization(existing.id)
       }
       // 用 fetchById 而不是复用 select * 的行：presentCapture 需要 join 出来的分类名
       return { outcome: 'duplicate', capture: this.presentCapture(await this.fetchById(existing.id)) }
@@ -761,6 +828,8 @@ export class ImportService {
         subjectId: classification.subjectId,
         termId: classification.termId,
       })
+      // 恢复分支同样要排后台标准化：这条路径也是「刚完成登记」的入口
+      this.scheduleStandardization(existing.id)
       return { outcome: 'imported', capture: this.presentCapture(capture) }
     } catch (error) {
       throw this.normalizeError(error)
@@ -903,7 +972,7 @@ export class ImportService {
    *   1. `SELECT ... FOR UPDATE` 锁住 Capture，确认它仍是 copied 且无 page_id
    *      （幂等：并发恢复的第二方会看到 registered + page_id 并直接返回）；
    *   2. INSERT documents（用导入阶段已解析的 subject_id/term_id，不从路径反查）；
-   *   3. INSERT pages（status 显式 'pending'，本步不可能 organized）；
+   *   3. INSERT pages（status 显式 'pending'：本步只建页，不改页状态）；
    *   4. UPDATE captures SET status='registered', page_id=$page, last_error=NULL
    *      `AND status='copied' AND page_id IS NULL`（乐观条件兜底）；
    *   5. UPDATE pages SET preferred_capture_id=$capture
@@ -1017,7 +1086,7 @@ export class ImportService {
     )
     const documentId = documentResult.rows[0].id
 
-    // status 显式写 'pending'：本步不可能 organized（还没有 standardized asset），
+    // status 显式写 'pending'：本步只建页，不推进页状态（还没有 standardized asset），
     // 也不该依赖列默认值去表达「这一页还没整理完」这个业务事实。
     const pageResult = await client.query(
       `insert into ${this.schema}.pages (document_id, status)
@@ -1186,17 +1255,23 @@ export class ImportService {
    * original_url 只暴露路由相对地址：页面用 <img src> 直接取，且绝不泄露
    * 本机绝对路径。路径分段分别 encode，避免空格/中文把 URL 弄坏。
    *
-   * @param {any} row captures 行
+   * 标准化字段（6B）的口径见 presentStandardization：
+   *  · `standardization` 只描述**这张 Capture 自己最新版本**的状态；
+   *  · `displayImage` 是「图库该用哪张图」的单一答案 —— 前端不需要自己拼。
+   *
+   * @param {any} row captures 行（captureSelect 形状）
    * @returns {object} 面向 UI 的 Capture
    */
   presentCapture(row) {
     const segments = String(row.original_path ?? '').split('/')
+    const originalUrl = `/wrongbook/originals/${segments.map(encodeURIComponent).join('/')}`
+    const standardization = this.presentStandardization(row)
     return {
       id: row.id,
       sha256: typeof row.sha256 === 'string' ? row.sha256 : Buffer.isBuffer(row.sha256) ? row.sha256.toString('hex') : null,
       originalPath: row.original_path,
       originalFilename: row.original_filename,
-      originalUrl: `/wrongbook/originals/${segments.map(encodeURIComponent).join('/')}`,
+      originalUrl,
       mediaType: row.media_type,
       byteSize: row.byte_size === null || row.byte_size === undefined ? null : Number(row.byte_size),
       width: row.width,
@@ -1206,12 +1281,111 @@ export class ImportService {
       subject: row.subject_code ? { code: row.subject_code, displayName: row.subject_display_name } : null,
       term: row.term_code ? { code: row.term_code, displayName: row.term_display_name } : null,
       createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
+      standardization,
+      displayImage: this.presentDisplayImage(row, originalUrl, standardization),
+    }
+  }
+
+  /**
+   * 把 captureSelect 的标准化投影整理成公开形状。
+   *
+   * 边界（每一处都在挡一类真实缺陷）：
+   *  · 没有 transform（transform_id 为 NULL）→ 一律 none。**不**把 none 映射成
+   *    queued：数据库里没有这个状态，Host 重启后内存队列会消失，映射成 queued
+   *    会让从未处理过的照片永久显示「排队中」；
+   *  · 只有 ready 才给 assets。数据库投影已经把「一个 ready 一个 failed」
+   *    归到 failed，所以这里再判一次 status 是双保险；
+   *  · URL 只按 asset id 拼路由相对地址，**绝不**读取 storage_path
+   *    （SQL 投影里也没有它 —— 不投影就不会泄露）。
+   *
+   * @param {any} row captureSelect 行
+   * @returns {object} standardization 字段
+   */
+  presentStandardization(row) {
+    const transformId = row.transform_id ?? null
+    if (transformId === null) {
+      return {
+        status: 'none',
+        transformId: null,
+        version: null,
+        lastError: null,
+        assets: { standardized: null, thumbnail: null },
+      }
+    }
+    const status = row.standardization_status ?? 'failed'
+    const ready = status === 'ready'
+    return {
+      status,
+      transformId,
+      version: row.transform_version === null || row.transform_version === undefined
+        ? null
+        : Number(row.transform_version),
+      lastError: row.standardization_last_error ?? null,
+      assets: {
+        standardized: ready ? this.presentStandardizedAsset(row.standardized_asset) : null,
+        thumbnail: ready ? this.presentStandardizedAsset(row.thumbnail_asset) : null,
+      },
+    }
+  }
+
+  /**
+   * 把 SQL 里的 jsonb 资产投影（或 mock 直接给的对象）转成公开形状。
+   *
+   * @param {any} value `{id, width, height}` 或 null
+   * @returns {object|null} 资产
+   */
+  presentStandardizedAsset(value) {
+    if (value === null || value === undefined || typeof value !== 'object') return null
+    if (typeof value.id !== 'string' || value.id === '') return null
+    return {
+      id: value.id,
+      // 只有 id 来自数据库，URL 由 Host 现拼：响应里永远不出现文件系统路径
+      url: `/wrongbook/assets?asset_id=${encodeURIComponent(value.id)}`,
+      width: value.width === null || value.width === undefined ? null : Number(value.width),
+      height: value.height === null || value.height === undefined ? null : Number(value.height),
+    }
+  }
+
+  /**
+   * 决定这张 Capture 在图库/封面/查看器里显示哪张图。
+   *
+   * 充要条件只有一种：**最新版本**的 standardized 与 thumbnail **都** ready，
+   * 且两个资产都属于这张 Capture 自己（SQL 的 lateral join 已保证）。
+   *
+   * 其余一切情况都用原件，包括「历史版本 ready、最新版本 failed/needs_review」——
+   * 这是决定②与 DESIGN 约束 11 的硬要求：最新一次处理失败时回退显示旧图，
+   * 会让用户看到的图与他刚才的操作结果不一致（他以为是新图，其实是被替换过的旧图）。
+   *
+   * @param {any} row captureSelect 行
+   * @param {string} originalUrl 原件路由地址
+   * @param {object} standardization 已整理好的标准化字段
+   * @returns {object} displayImage
+   */
+  presentDisplayImage(row, originalUrl, standardization) {
+    const standardized = standardization.assets.standardized
+    const thumbnail = standardization.assets.thumbnail
+    if (standardization.status === 'ready' && standardized !== null && thumbnail !== null) {
+      return {
+        source: 'standardized',
+        url: standardized.url,
+        thumbnailUrl: thumbnail.url,
+        width: standardized.width,
+        height: standardized.height,
+      }
+    }
+    return {
+      source: 'original',
+      url: originalUrl,
+      thumbnailUrl: originalUrl,
+      // 原件尺寸直接给 captures 上的真实像素（不是派生图尺寸）
+      width: row.width === null || row.width === undefined ? null : Number(row.width),
+      height: row.height === null || row.height === undefined ? null : Number(row.height),
     }
   }
 }
 
 /**
- * 图库/单条共用的 SELECT 模板（`{SCHEMA}` 由实例按配置替换）。
+ * 图库/单条共用的 SELECT 模板（`{SCHEMA}` 与 `{STALE_TIMEOUT_MS}` 由实例替换）。
  *
  * sha256 用 encode() 输出 hex：pg 默认把 bytea 读成 Buffer，直接 JSON 序列化会变成
  * `{"type":"Buffer","data":[...]}`，UI 还得二次解码；在 SQL 侧转好更干净。
@@ -1220,6 +1394,24 @@ export class ImportService {
  * 归档路径的两级目录表达），所以用 original_path 的前两段去 join 字典表。
  * 字典表两侧都有唯一约束（uq_subjects_directory_name / uq_terms_directory_name），
  * join 不会放大行数。
+ *
+ * 标准化投影（6B）用**一个** LEFT JOIN LATERAL，每张 Capture 只取它自己最新的
+ * 一个 transform，并在同一个子查询里拼两类 asset。为什么必须这样做：
+ *   · 分开查询会变成 per-Capture 的 N+1（图库一次 50 张就是 50 次往返）；
+ *   · 「取最新版本」必须在 SQL 里定，前端拿两份列表再对齐一定会出现
+ *     「封面用了别的 Capture 的派生图」这种串图缺陷——跨 Capture 串图是
+ *     本步最不可接受的错误；
+ *   · `displayImage` 的充要条件是「两个 asset 都 ready」，所以状态判定与
+ *     资产 JSON 必须来自**同一个** latest 行，不能分两次读。
+ *
+ * 状态推导的优先级（与 StandardizeService.getStatus 保持同一口径）：
+ *   ready（两个都 ready）→ generating（有未陈旧的 generating）→ needs_review
+ *   （两条都 failed 且都带 NEEDS_REVIEW: 前缀）→ failed。
+ * 陈旧的 generating 落在 failed 上：它背后没有活着的进程，继续显示「生成中」
+ * 会让卡片无限转圈。回收由启动恢复负责（决定②）。
+ *
+ * 注意 SQL 里**不投影** storage_path / processed_root / 任何绝对路径：
+ * 前端拿到的 URL 全部由 presentCapture 按 asset id 现拼。
  */
 const CAPTURE_SELECT_TEMPLATE = `
   select c.id,
@@ -1237,8 +1429,80 @@ const CAPTURE_SELECT_TEMPLATE = `
           s.code     as subject_code,
           s.display_name as subject_display_name,
           t.code     as term_code,
-          t.display_name as term_display_name
+          t.display_name as term_display_name,
+          standardization.transform_id,
+          standardization.transform_version,
+          standardization.standardization_status,
+          standardization.standardization_last_error,
+          standardization.standardized_asset,
+          standardization.thumbnail_asset
     from {SCHEMA}.captures c
     left join {SCHEMA}.subjects s on s.directory_name = split_part(c.original_path, '/', 1)
     left join {SCHEMA}.terms  t on t.directory_name = split_part(c.original_path, '/', 2)
+    left join lateral (
+      select
+        latest.id as transform_id,
+        latest.version as transform_version,
+
+        case
+          when standardized.status = 'ready'
+           and thumbnail.status = 'ready'
+            then 'ready'
+
+          when (
+            standardized.status = 'generating'
+            and standardized.updated_at >=
+              now() - ({STALE_TIMEOUT_MS}::bigint * interval '1 millisecond')
+          ) or (
+            thumbnail.status = 'generating'
+            and thumbnail.updated_at >=
+              now() - ({STALE_TIMEOUT_MS}::bigint * interval '1 millisecond')
+          )
+            then 'generating'
+
+          when standardized.status = 'failed'
+           and thumbnail.status = 'failed'
+           and standardized.last_error like 'NEEDS_REVIEW:%'
+           and thumbnail.last_error like 'NEEDS_REVIEW:%'
+            then 'needs_review'
+
+          else 'failed'
+        end as standardization_status,
+
+        coalesce(standardized.last_error, thumbnail.last_error)
+          as standardization_last_error,
+
+        case
+          when standardized.status = 'ready'
+           and thumbnail.status = 'ready'
+            then jsonb_build_object(
+              'id', standardized.id,
+              'width', standardized.width,
+              'height', standardized.height
+            )
+          else null
+        end as standardized_asset,
+
+        case
+          when standardized.status = 'ready'
+           and thumbnail.status = 'ready'
+            then jsonb_build_object(
+              'id', thumbnail.id,
+              'width', thumbnail.width,
+              'height', thumbnail.height
+            )
+          else null
+        end as thumbnail_asset
+
+      from {SCHEMA}.page_transforms latest
+      left join {SCHEMA}.image_assets standardized
+        on standardized.transform_id = latest.id
+       and standardized.kind = 'standardized'
+      left join {SCHEMA}.image_assets thumbnail
+        on thumbnail.transform_id = latest.id
+       and thumbnail.kind = 'thumbnail'
+      where latest.source_capture_id = c.id
+      order by latest.version desc, latest.created_at desc
+      limit 1
+    ) standardization on true
 `

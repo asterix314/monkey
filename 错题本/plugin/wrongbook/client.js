@@ -21,6 +21,42 @@ window.__ModuleLoader__.load({
     const PANEL = 'wrongbook'
     const API = '/wrongbook'
 
+    // ---- 6B：按需加载的浏览器 chunk ------------------------------------
+    //
+    // 必须用 require.async 加载 `client.*.js` chunk：package.json 的 exports
+    // 只解决「打包/测试能定位到文件」，浏览器**不会**因此自动加载它。
+    //
+    // 每个模块只 require.async 一次（Promise 缓存）：重复调用会让同一个
+    // chunk 被下载/执行多次，而第二次的 factory 又会重建一份导出。
+    let imageUtilsPromise = null
+    let imageViewerPromise = null
+
+    function loadImageUtils() {
+      if (imageUtilsPromise === null) {
+        imageUtilsPromise = Promise.resolve()
+          .then(() => require.async('./client.image-utils.js'))
+          .catch((error) => {
+            // 失败要把缓存清掉：否则一次网络抖动会让「图片工具永远不可用」，
+            // 用户只能刷新整个页面。
+            imageUtilsPromise = null
+            throw error
+          })
+      }
+      return imageUtilsPromise
+    }
+
+    function loadImageViewer() {
+      if (imageViewerPromise === null) {
+        imageViewerPromise = Promise.resolve()
+          .then(() => require.async('./client.image-viewer.js'))
+          .catch((error) => {
+            imageViewerPromise = null
+            throw error
+          })
+      }
+      return imageViewerPromise
+    }
+
     // 单张上传上限：与 Host 端 config.upload_max_bytes 默认值一致（用户已确认 32 MiB）。
     // 客户端提前拦一次只是为了少传 30 MiB 无用字节；**真正的权威检查在 Host**，
     // 改这里的常量不会放宽任何安全边界。
@@ -133,6 +169,50 @@ window.__ModuleLoader__.load({
       .wb-detail-item { display: flex; align-items: center; gap: 8px; }
       .wb-detail-thumb { flex: 0 0 auto; width: 48px; height: 48px; object-fit: cover; border-radius: 4px; display: block; background: var(--dsw-alias-bg-skeleton); }
       .wb-group-notice { display: block; margin-bottom: 16px; padding: 8px 12px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-layer-1); font-size: 13px; word-break: break-all; }
+
+      /* ---- 6B：标准化状态徽标 ------------------------------------------ */
+      /* 五种状态各一个类。颜色全部来自 --dsw-alias-state-*，不写 hex、不写
+         var() 第二参 fallback —— 主题缺失时宁可无色，也不要落回硬编码色
+         （那会让暗色主题下白底白字）。 */
+      .wb-badge-pending { border-color: var(--dsw-alias-border-l3); color: var(--dsw-alias-label-tertiary); }
+      .wb-badge-active { border-color: var(--dsw-alias-state-warn-primary); color: var(--dsw-alias-state-warn-primary); }
+      .wb-badge-warn { border-color: var(--dsw-alias-state-warn-primary); color: var(--dsw-alias-state-warn-primary); }
+
+      /* ---- 6B：页面内图片查看器（模态）--------------------------------- */
+      /* 遮罩用 fixed/inset 0 覆盖整页；dialog 限宽限高，避免在超宽屏上变成
+         一整块没有边距的白色区域，也避免在小窗口里溢出到无法关闭。 */
+      .wb-viewer-backdrop { position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center; padding: 16px; background: var(--dsw-alias-bg-mask-photo); }
+      .wb-viewer-dialog { display: flex; flex-direction: column; width: min(1120px, calc(100vw - 32px)); height: min(90vh, 960px); border: 1px solid var(--dsw-alias-border-l2); border-radius: 12px; background: var(--dsw-alias-bg-overlay); box-shadow: 0 12px 40px var(--dsw-alias-bg-mask-photo); overflow: hidden; }
+      .wb-viewer-dialog:focus { outline: none; }
+      .wb-viewer-header { display: flex; align-items: center; gap: 12px; padding: 10px 14px; border-bottom: 1px solid var(--dsw-alias-border-l2); }
+      .wb-viewer-title { margin: 0; font-size: 14px; font-weight: 600; color: var(--dsw-alias-label-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .wb-viewer-close { margin-left: auto; }
+      .wb-viewer-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 8px 14px; border-bottom: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-button-tool-bar-fill); }
+      .wb-viewer-tool-group { display: inline-flex; align-items: center; gap: 6px; }
+      .wb-viewer-tool { appearance: none; border: 1px solid var(--dsw-alias-border-l3); border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-button-tool-bar-fill); }
+      .wb-viewer-tool:hover:not(:disabled) { background: var(--dsw-alias-button-tool-bar-hover); }
+      .wb-viewer-tool:disabled { opacity: .5; cursor: default; }
+      .wb-viewer-tool-active { border-color: var(--dsw-alias-interactive-bg-active); background: var(--dsw-alias-interactive-bg-active); }
+      .wb-viewer-zoom { min-width: 46px; text-align: center; font-size: 12px; font-variant-numeric: tabular-nums; color: var(--dsw-alias-label-secondary); }
+      .wb-viewer-viewport { position: relative; flex: 1 1 auto; min-height: 0; overflow: hidden; background: var(--dsw-alias-bg-document-preview); touch-action: none; }
+      .wb-viewer-image { position: absolute; left: 50%; top: 50%; transform-origin: center center; max-width: none; max-height: none; user-select: none; -webkit-user-drag: none; }
+      .wb-viewer-image-dragging { will-change: transform; }
+      .wb-viewer-status { font-size: 12px; color: var(--dsw-alias-label-document-preview); }
+      .wb-viewer-notice { position: absolute; left: 12px; bottom: 12px; right: 12px; padding: 6px 10px; border-radius: 6px; font-size: 12px; color: var(--dsw-alias-label-document-preview); background: var(--dsw-alias-bg-skeleton); }
+      .wb-viewer-error { display: flex; align-items: center; justify-content: center; height: 100%; padding: 24px; text-align: center; font-size: 13px; color: var(--dsw-alias-state-error-primary); }
+      .wb-viewer-empty { display: flex; align-items: center; justify-content: center; flex: 1 1 auto; font-size: 13px; color: var(--dsw-alias-label-secondary); }
+
+      /* ---- 6B：页面卡头部（封面按钮 + 展开按钮，**不嵌套**）------------- */
+      /* 封面要能单独「查看大图」，展开/收起也要能点 —— 两个动作不能塞进同一个
+         <button>（button 里套 button 是无效 HTML，点击目标也会互相抢）。 */
+      .wb-page-head { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-bottom: 1px solid var(--dsw-alias-border-l1); }
+      .wb-cover-btn { flex: 0 0 auto; display: block; appearance: none; padding: 0; border: 0; background: transparent; border-radius: 6px; cursor: zoom-in; }
+      .wb-cover-btn:hover .wb-thumb { outline: 2px solid var(--dsw-alias-interactive-bg-active); }
+      .wb-page-open { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 10px; appearance: none; border: 0; background: transparent; text-align: left; font: inherit; color: inherit; cursor: pointer; padding: 4px 6px; border-radius: 6px; }
+      .wb-page-open:hover { background: var(--dsw-alias-interactive-bg-hover); }
+      .wb-view-btn { flex: 0 0 auto; appearance: none; border: 1px solid var(--dsw-alias-border-l3); background: var(--dsw-alias-button-tool-bar-fill); color: var(--dsw-alias-label-primary); border-radius: 6px; padding: 3px 9px; font-size: 11px; cursor: pointer; }
+      .wb-view-btn:hover { background: var(--dsw-alias-button-tool-bar-hover); }
+      .wb-badge + .wb-badge { margin-left: 4px; }
     `
 
     // ---- 数据获取 --------------------------------------------------------
@@ -338,7 +418,23 @@ window.__ModuleLoader__.load({
      *
      * 失败时明确换成一段错误提示，并把原始 URL 以等宽小字附上，便于核对。
      */
+    /**
+     * 6B：工具 chunk 就绪后由它接管 SafeImage。
+     *
+     * 为什么允许存在两份（本文件里一份、chunk 里一份）：首屏渲染时 chunk 还没
+     * 下载完，若这里直接渲染「加载占位」，图库里所有图片会闪一次。
+     * 一旦 chunk 就绪就把组件类型换掉 —— React 会卸载旧实现，
+     * 因此长期只保留 chunk 里那一份状态机。
+     */
+    let UtilsSafeImage = null
+
     function SafeImage(props) {
+      const Impl = UtilsSafeImage === null ? FallbackSafeImage : UtilsSafeImage
+      return h(Impl, props)
+    }
+
+    /** 首屏兜底实现（与 chunk 版行为一致，只是不与工具模块共享）。 */
+    function FallbackSafeImage(props) {
       const [failed, setFailed] = React.useState(false)
       // URL 变了要重置：同一个组件复用到另一张图时必须重新尝试加载
       React.useEffect(() => {
@@ -363,8 +459,35 @@ window.__ModuleLoader__.load({
         src: props.src,
         alt: props.alt,
         loading: props.loading,
+        draggable: false,
         onError: () => setFailed(true),
       })
+    }
+
+    // ---- 6B：标准化徽标（首屏兜底 + chunk 接管）-------------------------
+
+    /** 五种标准化状态的徽标（与 client.image-utils.js 的 BADGES 逐字一致）。 */
+    const FALLBACK_BADGES = {
+      none: { text: '待处理', className: 'wb-badge wb-badge-pending', active: false },
+      generating: { text: '标准化中', className: 'wb-badge wb-badge-active', active: true },
+      ready: { text: '已标准化', className: 'wb-badge wb-badge-ok', active: false },
+      failed: { text: '标准化失败·显示原件', className: 'wb-badge wb-badge-err', active: false },
+      needs_review: { text: '待复核·显示原件', className: 'wb-badge wb-badge-warn', active: false },
+    }
+
+    /** chunk 版徽标实现（加载完成后替换兜底实现）。 */
+    let UtilsBadge = null
+
+    /**
+     * Capture → 标准化徽标。
+     *
+     * 未知状态落到「待处理」而不是 ready：把一个无法识别的状态显示成
+     * 「已标准化」会让用户以为它已经处理好了。
+     */
+    function standardizationBadge(capture) {
+      if (UtilsBadge !== null) return UtilsBadge(capture)
+      const status = capture && capture.standardization ? capture.standardization.status : undefined
+      return FALLBACK_BADGES[status] ?? FALLBACK_BADGES.none
     }
 
     // ---- 第 6 步：人工归组的展示零件 -------------------------------------
@@ -415,6 +538,28 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Capture → 列表/卡片用的缩略图 URL。
+     *
+     * 一律用 Host 算好的 `displayImage.thumbnailUrl`：它已经处理了
+     * 「有可用标准化图就用缩略图，否则用原件」，前端不再自己判断 ——
+     * 判断写两遍一定会在某个分支上分叉，而这一轮最不能接受的就是
+     * 「卡片显示的图与实际状态不一致」。
+     *
+     * 字段缺失时回退 originalUrl 而不是空串：老数据（或 mock 里的旧形状）
+     * 仍能显示，而不是变成一整片破图。
+     *
+     * @param {object} capture presentCapture 的 Capture
+     * @returns {string} 缩略图 URL
+     */
+    function thumbnailUrlOf(capture) {
+      if (capture === null || capture === undefined) return ''
+      if (capture.displayImage && typeof capture.displayImage.thumbnailUrl === 'string') {
+        return capture.displayImage.thumbnailUrl
+      }
+      return typeof capture.originalUrl === 'string' ? capture.originalUrl : ''
+    }
+
+    /**
      * 待整理区的一条。
      *
      * 整条做成 <button>：键盘可 Tab 到、回车即选中；且不会出现「点整条」和
@@ -434,7 +579,7 @@ window.__ModuleLoader__.load({
           errorClassName: 'wb-img-missing wb-thumb-missing',
           errorText: '无法加载',
           errorTag: 'span',
-          src: item.originalUrl,
+          src: thumbnailUrlOf(item),
           alt: item.originalFilename,
           loading: 'lazy',
         }),
@@ -458,7 +603,7 @@ window.__ModuleLoader__.load({
             h(SafeImage, {
               className: 'wb-pane-img',
               errorClassName: 'wb-img-missing wb-pane-missing',
-              src: capture.originalUrl,
+              src: thumbnailUrlOf(capture),
               alt: capture.originalFilename,
             }),
             h('div', { className: 'wb-item-meta wb-mono' }, capture.originalFilename),
@@ -485,7 +630,7 @@ window.__ModuleLoader__.load({
             errorClassName: 'wb-img-missing wb-thumb-missing',
             errorText: '无法加载',
             errorTag: 'span',
-            src: cover.originalUrl,
+            src: thumbnailUrlOf(cover),
             alt: cover.originalFilename,
             loading: 'lazy',
           }),
@@ -504,48 +649,31 @@ window.__ModuleLoader__.load({
     /**
      * 页面图库的一张卡：一个 Page 一张（不是一张 Capture 一张）。
      *
-     * 详情（该页全部 Capture）放在卡片内部的局部状态里，而不是提到父组件：
-     * 展开/收起是纯展示状态，提上去会让父组件的 state 跟着页面数量线性增长，
-     * 且一次展开只影响这一张卡。换首选成功后通过 onChanged 通知父组件刷新列表。
+     * 6B 起改成**受控展开**：open / detail / detailError 全部由父组件持有。
+     *
+     * 为什么必须提到父级（而不是留在卡片私有 state）：
+     *  · 决定①要求「有活动任务时每 2 秒重取当前图库与**已展开**详情」——
+     *    父组件如果不知道哪些页展开着，就只能轮询全部页面（N 次请求）或
+     *    干脆不刷新详情（用户看到过期状态）；
+     *  · 查看器需要「该页最新详情里的 captures」，父级持有详情就是唯一真源，
+     *    卡片与查看器不会各拿一份快照。
+     *
+     * 封面与详情缩略图一律用 `displayImage.thumbnailUrl`：Host 已经算好
+     * 「该用标准化缩略图还是原件」，前端不再自己判断（判断写两遍必然分叉）。
      */
     function PageGalleryCard(props) {
       const card = props.card
       const pageId = card.page.id
-      const [open, setOpen] = React.useState(false)
-      const [detail, setDetail] = React.useState(null)
-      const [detailError, setDetailError] = React.useState(null)
-      const [loadingDetail, setLoadingDetail] = React.useState(false)
+      const open = props.open === true
+      const detail = props.detail ?? null
+      const detailError = props.detailError ?? null
+      const loadingDetail = props.loadingDetail === true
       const [busy, setBusy] = React.useState(false)
       const [notice, setNotice] = React.useState(null)
       const cover = card.preferredCapture
 
-      const loadDetail = React.useCallback(async () => {
-        setLoadingDetail(true)
-        setDetailError(null)
-        try {
-          const payload = await getJson(`/pages/detail?page_id=${encodeURIComponent(pageId)}`)
-          setDetail(payload)
-        } catch (error) {
-          setDetail(null)
-          setDetailError(error.message)
-        } finally {
-          setLoadingDetail(false)
-        }
-      }, [pageId])
-
-      // 每次展开都重新读一次：别的标签页/上一轮操作可能已经改过页内成员，
-      // 缓存住会让用户看到过期的照片清单。
-      const toggle = React.useCallback(() => {
-        const next = !open
-        setOpen(next)
-        setNotice(null)
-        if (next) loadDetail()
-      }, [open, loadDetail])
-
-      // onChanged 单独取出来放进依赖：props 对象每次渲染都是新的引用，
-      // 直接依赖 props 会让这个 useCallback 每帧都重建，等于没缓存。
       const onChanged = props.onChanged
-
+      const onOpenViewer = props.onOpenViewer
       const makePreferred = React.useCallback(async (captureId) => {
         setBusy(true)
         setNotice(null)
@@ -553,47 +681,69 @@ window.__ModuleLoader__.load({
           const result = await postJson('/pages/preferred', { page_id: pageId, capture_id: captureId })
           if (result.ok) {
             setNotice({ kind: 'ok', text: '已更换首选照片。其他照片仍然保留。' })
-            await loadDetail()
-            onChanged()
+            // 父级统一刷新：封面与详情都来自列表/详情数据，漏刷任何一块都会
+            // 让用户看到互相矛盾的两个界面。
+            await onChanged()
           } else {
             setNotice({ kind: 'error', text: result.error.message })
           }
         } finally {
           setBusy(false)
         }
-      }, [pageId, loadDetail, onChanged])
+      }, [pageId, onChanged])
 
       const captures = detail && Array.isArray(detail.captures) ? detail.captures : []
       const preferredId = detail ? detail.preferredCaptureId : null
+      // 封面按钮 / 详情行「查看」都要先确保详情已加载，再用**卡片实际封面**
+      // 的 id 作为初始 Capture（不是永远第一张）。
+      const openViewer = React.useCallback(async (captureId) => {
+        if (typeof onOpenViewer !== 'function') return
+        await props.onLoadDetail(pageId, { background: false })
+        onOpenViewer(pageId, captureId)
+      }, [onOpenViewer, pageId, props.onLoadDetail])
 
       return h('div', { className: 'wb-page-card' },
-        h('button', {
-          type: 'button',
-          className: 'wb-page-row',
-          onClick: toggle,
-          'aria-expanded': open ? 'true' : 'false',
-        },
+        h('div', { className: 'wb-page-head' },
+          // 封面是独立按钮（查看大图），展开/收起是另一个按钮 —— 两者不能嵌套：
+          // button 里套 button 是无效 HTML，点击目标也会互相抢。
           cover === null
             ? h('span', { className: 'wb-thumb wb-thumb-empty' }, '无封面')
-            : h(SafeImage, {
-              className: 'wb-thumb',
-              errorClassName: 'wb-img-missing wb-thumb-missing',
-              errorText: '无法加载',
-              errorTag: 'span',
-              src: cover.originalUrl,
-              alt: cover.originalFilename,
-              loading: 'lazy',
-            }),
-          h('span', { className: 'wb-item-main' },
-            h('span', { className: 'wb-item-title' }, pageSubjectTerm(card)),
-            h('span', { className: 'wb-item-meta' }, `共 ${card.captureCount} 张照片`),
-            h('span', { className: 'wb-item-meta' },
-              `最近拍摄 ${formatDateTime(card.latestCaptureAt)} · 状态 ${card.page.status}`),
-            card.displayCaptureSource === 'fallback'
-              ? h('span', { className: 'wb-cover-tag' }, '临时封面（未选首选）')
-              : null,
+            : h('button', {
+              type: 'button',
+              className: 'wb-cover-btn',
+              title: '查看大图',
+              onClick: () => openViewer(cover.id),
+            },
+              h(SafeImage, {
+                className: 'wb-thumb',
+                errorClassName: 'wb-img-missing wb-thumb-missing',
+                errorText: '无法加载',
+                errorTag: 'span',
+                // 只用该 cover 自己的 displayImage：绝不跨 Capture 串图
+                src: cover.displayImage ? cover.displayImage.thumbnailUrl : cover.originalUrl,
+                alt: cover.originalFilename,
+                loading: 'lazy',
+              }),
+            ),
+          h('button', {
+            type: 'button',
+            className: 'wb-page-open',
+            onClick: () => props.onToggle(pageId),
+            'aria-expanded': open ? 'true' : 'false',
+          },
+            h('span', { className: 'wb-item-main' },
+              h('span', { className: 'wb-item-title' }, pageSubjectTerm(card)),
+              h('span', { className: 'wb-item-meta' }, `共 ${card.captureCount} 张照片`),
+              h('span', { className: 'wb-item-meta' },
+                `最近拍摄 ${formatDateTime(card.latestCaptureAt)}`),
+              card.displayCaptureSource === 'fallback'
+                ? h('span', { className: 'wb-cover-tag' }, '临时封面（未选首选）')
+                : null,
+            ),
+            cover !== null ? h('span', { className: standardizationBadge(cover).className },
+              standardizationBadge(cover).text) : null,
+            h('span', { className: 'wb-badge' }, open ? '收起' : '展开'),
           ),
-          h('span', { className: 'wb-badge' }, open ? '收起' : '展开'),
         ),
 
         open && h('div', { className: 'wb-detail' },
@@ -608,14 +758,24 @@ window.__ModuleLoader__.load({
               className: 'wb-detail-thumb',
               errorClassName: 'wb-img-missing wb-detail-missing',
               errorText: '无法加载',
-              src: capture.originalUrl,
+              // 每张 Capture 用**自己的** displayImage 缩略图
+              src: capture.displayImage ? capture.displayImage.thumbnailUrl : capture.originalUrl,
               alt: capture.originalFilename,
               loading: 'lazy',
             }),
             h('span', { className: 'wb-item-main' },
               h('span', { className: 'wb-item-meta wb-mono' }, capture.originalFilename),
               h('span', { className: 'wb-item-meta' }, captureMeta(capture)),
+              // 注册状态徽标（item.status）与标准化徽标是两个维度，
+              // 各自渲染，不能互相覆盖。
+              h('span', { className: standardizationBadge(capture).className },
+                standardizationBadge(capture).text),
             ),
+            h('button', {
+              type: 'button',
+              className: 'wb-view-btn',
+              onClick: () => openViewer(capture.id),
+            }, '查看'),
             capture.id === preferredId
               ? h('span', { className: 'wb-badge wb-badge-ok' }, '当前首选')
               : h('button', {
@@ -629,6 +789,77 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /**
+     * 轮询控制器兜底实现（与 client.image-utils.js 的导出逐行为一致）。
+     *
+     * 为什么需要兜底：轮询 effect 在首屏就会跑，而工具 chunk 可能还没下载完。
+     * 没有兜底的话，一张刚导入的待处理照片要等 chunk 到位才开始轮询，
+     * 用户会以为后台处理没启动。chunk 就绪后改用 chunk 版，避免长期两份。
+     */
+    let UtilsPollingController = null
+
+    function createStandardizationPollingController(options) {
+      if (UtilsPollingController !== null) return UtilsPollingController(options)
+      const delayMs = Number(options.delayMs) > 0 ? Number(options.delayMs) : 2000
+      let handle = null
+      let generation = 0
+      let running = false
+      let disposed = false
+
+      function clearHandle() {
+        if (handle !== null) {
+          clearTimeout(handle)
+          handle = null
+        }
+      }
+
+      function scheduleNext() {
+        if (disposed || handle !== null) return
+        const myGeneration = generation
+        handle = setTimeout(() => {
+          handle = null
+          if (disposed || myGeneration !== generation) return
+          void tick(myGeneration)
+        }, delayMs)
+      }
+
+      async function tick(myGeneration) {
+        if (running) return
+        running = true
+        try {
+          await options.onTick()
+        } catch (error) {
+          if (typeof options.onError === 'function') options.onError(error)
+        } finally {
+          running = false
+        }
+        if (disposed || myGeneration !== generation) return
+        if (options.isActive()) scheduleNext()
+      }
+
+      return {
+        request() {
+          if (disposed || running) return
+          if (!options.isActive()) {
+            clearHandle()
+            return
+          }
+          scheduleNext()
+        },
+        stop() {
+          generation += 1
+          clearHandle()
+        },
+        dispose() {
+          disposed = true
+          generation += 1
+          clearHandle()
+        },
+        pending() {
+          return handle !== null
+        },
+      }
+    }
 
     // ---- 页面 ------------------------------------------------------------
     function WrongbookPage() {
@@ -706,6 +937,54 @@ window.__ModuleLoader__.load({
       const [groupBusy, setGroupBusy] = React.useState(null)
       const [groupNotice, setGroupNotice] = React.useState(null)
 
+      // ---- 6B 新增状态（刻意**追加在末尾**，减少对既有槽位测试的扰动）----
+      //
+      // expandedPageIds 用数组而不是 Set：Set 每次更新都要新建一个，且
+      // 序列化比较（测试/调试）不方便；页数是个位数，数组完全够用。
+      const [expandedPageIds, setExpandedPageIds] = React.useState([])
+      const [pageDetails, setPageDetails] = React.useState({})
+      const [pageDetailErrors, setPageDetailErrors] = React.useState({})
+      // viewer: null | {pageId, captureId}。同一时刻只允许一个查看器。
+      const [viewer, setViewer] = React.useState(null)
+      // 后台轮询的非阻塞提示（轮询失败 / 等待后台处理超时）
+      const [pollNotice, setPollNotice] = React.useState(null)
+      // 刚导入后等待 Host 开始标准化的标记：{batchId, emptyRounds}
+      // 这是**导入动作的 UI 提示**，不是 Host 状态事实 —— 绝不能让
+      // none 变成持久显示的 queued。
+      const [awaitingStandardization, setAwaitingStandardization] = React.useState(null)
+      // 首次打开时才加载查看器 chunk（state 放在这里，保持槽位顺序稳定）
+      const [ViewerComponent, setViewerComponent] = React.useState(null)
+      // 每页详情的 loading 标记（按 pageId 分键）
+      const [pageDetailLoading, setPageDetailLoading] = React.useState({})
+      // 轮询 tick 完成计数：用来在**渲染后**判断这一轮有没有看到 generating
+      // （pollTick 的闭包里读到的状态是旧的，直接用会滞后一轮）。
+      const [tickSeq, setTickSeq] = React.useState(0)
+
+      // 一个单纯的「重渲染」计数器：图片工具 chunk 就绪后要换掉徽标/SafeImage
+      // 的实现，而它们在模块作用域，不是 state —— 只能靠一次重渲染生效。
+      const [imageUtilsVersion, setImageUtilsVersion] = React.useState(0)
+      const forceRerender = setImageUtilsVersion
+      void imageUtilsVersion
+
+      // ---- 6B refs（不进 useState 槽位，避免打乱既有槽位测试）------------
+      const mountedRef = React.useRef(true)
+      // 轮询代际号：stop/dispose 后旧 tick 必须能识别自己是老一代
+      const pollGenerationRef = React.useRef(0)
+      // 每轮轮询是否在途（禁止重叠轮询）
+      const pollInFlightRef = React.useRef(false)
+      // 各类请求的序号：手动刷新与后台刷新交错时，**最后发起的请求获胜**
+      const capturesSeqRef = React.useRef(0)
+      const gallerySeqRef = React.useRef(0)
+      const detailSeqRef = React.useRef({})
+      // 轮询控制器（懒创建）
+      const pollControllerRef = React.useRef(null)
+      // 控制器要读「最新」的 shouldPoll / tick，但它的实例只创建一次 ——
+      // 用 ref 传递最新值，避免每次渲染都重建控制器（重建会丢定时器代际号）。
+      const shouldPollRef = React.useRef(false)
+      const pollTickRef = React.useRef(async () => {})
+      // 已处理过的 tickSeq（防止同一个 tick 被重复计数）
+      const processedTickRef = React.useRef(0)
+
       const checkHealth = React.useCallback(async () => {
         setLoadingHealth(true)
         setHealthError(null)
@@ -732,17 +1011,38 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
-      const loadCaptures = React.useCallback(async () => {
-        setLoadingCaptures(true)
-        setCapturesError(null)
+      /**
+       * 图库：GET /captures。
+       *
+       * `background:true` 是 6B 轮询专用：不给用户看 loading 文案、
+       * 失败也**不清空**已有数据 —— 一次后台抖动让整面图库变空白，
+       * 比「暂时没刷新」糟糕得多。
+       *
+       * 序号防护：手动刷新与后台刷新可能交错，最后发起的请求才允许写 state。
+       */
+      const loadCaptures = React.useCallback(async ({ background = false } = {}) => {
+        capturesSeqRef.current += 1
+        const seq = capturesSeqRef.current
+        if (!background) {
+          setLoadingCaptures(true)
+          setCapturesError(null)
+        }
         try {
           const payload = await getJson('/captures')
+          if (!mountedRef.current || seq !== capturesSeqRef.current) return
           setCaptures(Array.isArray(payload.items) ? payload.items : [])
+          if (background) setCapturesError(null)
         } catch (error) {
-          setCaptures(null)
-          setCapturesError(error.message)
+          if (!mountedRef.current || seq !== capturesSeqRef.current) return
+          if (background) {
+            // 后台失败保留旧图，只给一条非阻塞警告
+            setPollNotice({ kind: 'warn', text: `后台刷新图库失败：${error.message}` })
+          } else {
+            setCaptures(null)
+            setCapturesError(error.message)
+          }
         } finally {
-          setLoadingCaptures(false)
+          if (!background && mountedRef.current) setLoadingCaptures(false)
         }
       }, [])
 
@@ -751,6 +1051,30 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         loadDictionaries()
       }, [loadDictionaries])
+
+      // 首屏加载图片工具 chunk：徽标与轮询控制器会从兜底实现换成 chunk 版。
+      // 失败只记一条非阻塞提示 —— 页面其余部分仍然可用（图片与查看器入口
+      // 走兜底/懒加载），绝不能因为一个 chunk 拉不到就白屏。
+      React.useEffect(() => {
+        let cancelled = false
+        loadImageUtils()
+          .then((mod) => {
+            if (cancelled) return
+            UtilsBadge = mod.standardizationBadge
+            UtilsSafeImage = mod.createSafeImageComponent(React)
+            UtilsPollingController = mod.createStandardizationPollingController
+            // chunk 就绪后立刻让它接管：否则徽标仍停在兜底实现上，
+            // 直到下一次无关的状态变化才换过来。
+            forceRerender((value) => value + 1)
+          })
+          .catch((error) => {
+            if (cancelled || !mountedRef.current) return
+            setPollNotice({ kind: 'warn', text: `图片工具加载失败：${error.message}` })
+          })
+        return () => {
+          cancelled = true
+        }
+      }, [])
 
       /**
        * 待整理区：GET /captures?limit=200 → 前端过滤 pageId === null。
@@ -803,17 +1127,28 @@ window.__ModuleLoader__.load({
        * 与候选列表分开请求是刻意的：图库要回答「现在一共有哪些页」，
        * 不能被「归组」区的搜索条件影响。
        */
-      const loadGallery = React.useCallback(async () => {
-        setLoadingGallery(true)
-        setGalleryError(null)
+      const loadGallery = React.useCallback(async ({ background = false } = {}) => {
+        gallerySeqRef.current += 1
+        const seq = gallerySeqRef.current
+        if (!background) {
+          setLoadingGallery(true)
+          setGalleryError(null)
+        }
         try {
           const payload = await getJson('/pages?limit=50')
+          if (!mountedRef.current || seq !== gallerySeqRef.current) return
           setGalleryItems(Array.isArray(payload.items) ? payload.items : [])
+          if (background) setGalleryError(null)
         } catch (error) {
-          setGalleryItems(null)
-          setGalleryError(error.message)
+          if (!mountedRef.current || seq !== gallerySeqRef.current) return
+          if (background) {
+            setPollNotice({ kind: 'warn', text: `后台刷新页面列表失败：${error.message}` })
+          } else {
+            setGalleryItems(null)
+            setGalleryError(error.message)
+          }
         } finally {
-          setLoadingGallery(false)
+          if (!background && mountedRef.current) setLoadingGallery(false)
         }
       }, [])
 
@@ -831,6 +1166,226 @@ window.__ModuleLoader__.load({
         loadGallery()
       }, [loadGallery])
 
+      /** 设置某页的详情 loading 标记（按 pageId 分键，互不干扰）。 */
+      const setLoadingDetailFor = React.useCallback((pageId, value) => {
+        setPageDetailLoading((current) => {
+          if (current[pageId] === value) return current
+          const next = { ...current }
+          if (value) next[pageId] = true
+          else delete next[pageId]
+          return next
+        })
+      }, [])
+
+      /**
+       * 单页详情：GET /pages/detail?page_id=...。
+       *
+       * 受控展开后详情由父级持有：轮询要刷「已展开页面」，查看器要拿最新
+       * captures —— 两者都必须读同一份数据，卡片私有 state 做不到。
+       *
+       * 序号按 pageId 分开记：A 页的慢响应绝不能覆盖 B 页的新响应。
+       *
+       * @param {string} pageId pages.id
+       * @param {{ background?: boolean }} [options] background=true 时不显示 loading、失败不清空
+       * @returns {Promise<object|null>} 详情（失败时 null）
+       */
+      const loadDetail = React.useCallback(async (pageId, { background = false } = {}) => {
+        const seqs = detailSeqRef.current
+        const nextSeq = (seqs[pageId] ?? 0) + 1
+        seqs[pageId] = nextSeq
+        if (!background) {
+          setLoadingDetailFor(pageId, true)
+          setPageDetailErrors((current) => {
+            if (current[pageId] === undefined) return current
+            const next = { ...current }
+            delete next[pageId]
+            return next
+          })
+        }
+        try {
+          const payload = await getJson(`/pages/detail?page_id=${encodeURIComponent(pageId)}`)
+          if (!mountedRef.current || seqs[pageId] !== nextSeq) return null
+          setPageDetails((current) => ({ ...current, [pageId]: payload }))
+          if (background) {
+            setPageDetailErrors((current) => {
+              if (current[pageId] === undefined) return current
+              const next = { ...current }
+              delete next[pageId]
+              return next
+            })
+          }
+          return payload
+        } catch (error) {
+          if (!mountedRef.current || seqs[pageId] !== nextSeq) return null
+          if (background) {
+            // 后台失败保留旧详情（否则整个展开区会塌成一行错误）
+            setPollNotice({ kind: 'warn', text: `后台刷新页面详情失败：${error.message}` })
+          } else {
+            setPageDetailErrors((current) => ({ ...current, [pageId]: error.message }))
+          }
+          return null
+        } finally {
+          if (!background && mountedRef.current) setLoadingDetailFor(pageId, false)
+        }
+      }, [])
+
+      /**
+       * 展开/收起一页。
+       *
+       * 展开时**立刻**读一次详情（不能让用户先看到空框），收起时不动数据。
+       * 每次都重新读而不是复用缓存：别的标签页、或上一轮操作都可能已经改过
+       * 页内成员，缓存住会让用户看到过期的照片清单 —— 那正是「展开」这个
+       * 动作本身要回答的问题。
+       */
+      const togglePage = React.useCallback((pageId) => {
+        const willExpand = !expandedPageIds.includes(pageId)
+        setExpandedPageIds((current) => {
+          if (current.includes(pageId)) return current.filter((id) => id !== pageId)
+          return [...current, pageId]
+        })
+        setPollNotice(null)
+        if (willExpand) loadDetail(pageId)
+      }, [expandedPageIds, loadDetail])
+
+      /**
+       * 页面级轮询协调器（决定①）。
+       *
+       * 为什么是**一个**控制器而不是每张卡各 setInterval：
+       *  · N 张卡 = N 个定时器，同一时刻一起发请求；而且每张卡都看不到其他卡
+       *    是否还有活动任务，「全停」这个条件根本无法在单卡内判断；
+       *  · 停止条件（任一可见 Capture 仍是 generating）只有页级视图知道。
+       *
+       * 轮询**只做读**：/captures、/pages，以及**已展开**页面的详情。
+       * 绝不请求 /standardize，也绝不 POST —— 自动触发是 Host 调度器的职责。
+       *
+       * 导入等待上限：刚导入时 Host 可能还没把任务插进 DB（返回的 Capture
+       * 状态是 none）。这种「短暂等待」最多连续 5 次空轮询（约 10 秒），
+       * 之后停止并提示，避免 none 被永久轮询。
+       */
+      const pollTick = React.useCallback(async () => {
+        if (pollInFlightRef.current) return
+        pollInFlightRef.current = true
+        const generation = pollGenerationRef.current
+        try {
+          // 顺序执行，不 Promise.all：便于测试观察、也降低连接池压力
+          await loadCaptures({ background: true })
+          if (generation !== pollGenerationRef.current || !mountedRef.current) return
+          await loadGallery({ background: true })
+          if (generation !== pollGenerationRef.current || !mountedRef.current) return
+          // 只刷**已展开**的页面，逐个顺序执行
+          for (const pageId of expandedPageIds) {
+            if (generation !== pollGenerationRef.current || !mountedRef.current) return
+            await loadDetail(pageId, { background: true })
+          }
+        } finally {
+          pollInFlightRef.current = false
+          if (mountedRef.current && generation === pollGenerationRef.current) {
+            setTickSeq((value) => value + 1)
+          }
+        }
+      }, [loadCaptures, loadGallery, loadDetail, expandedPageIds])
+
+      // ---- 可见 Capture 与「是否需要继续轮询」的判断 ----
+      //
+      // 可见 = 图库列表 + 已展开页面的详情 + 待整理列表。三处的 Capture 都
+      // 带 standardization.status（Host 统一投影），所以这里不需要额外请求。
+      // 直接算，不用 useMemo：列表规模是个位数，缓存收益为零；而 useMemo 会
+      // 让「测试用的极简 React 替身」多实现一个 hook（它不共享 hook 链表）。
+      const visibleCaptures = (() => {
+        const merged = []
+        if (Array.isArray(captures)) merged.push(...captures)
+        if (Array.isArray(pendingItems)) merged.push(...pendingItems)
+        for (const pageId of expandedPageIds) {
+          const detail = pageDetails[pageId]
+          if (detail && Array.isArray(detail.captures)) merged.push(...detail.captures)
+        }
+        return merged
+      })()
+
+      const hasGeneratingCapture = visibleCaptures.some(
+        (item) => item && item.standardization && item.standardization.status === 'generating',
+      )
+      // 刚导入后仍在等待 Host 插入任务：最多 5 轮空转
+      const awaitingPoll = awaitingStandardization !== null && awaitingStandardization.emptyRounds < 5
+      const shouldPoll = hasGeneratingCapture || awaitingPoll
+
+      // 一旦真的看到 generating，就不需要「导入等待」这个提示了
+      React.useEffect(() => {
+        if (hasGeneratingCapture && awaitingStandardization !== null) {
+          setAwaitingStandardization(null)
+        }
+      }, [hasGeneratingCapture, awaitingStandardization])
+
+      /**
+       * 每个轮询 tick 结束后给「导入等待」记一次空轮转。
+       *
+       * 用 tickSeq 而不是直接在 pollTick 里 setState：pollTick 里读到的
+       * captures/expandedPageIds 都是**闭包里的旧值**，用它判断「这一轮有没有
+       * 看到 generating」会永远滞后一轮，导致多轮空转或少轮空转。
+       * 这里用渲染后的最新可见 Capture 来判断，语义才正确。
+       */
+      React.useEffect(() => {
+        if (tickSeq === 0) return
+        // 每个 tick 只处理一次：这个 effect 的依赖里也有 awaitingStandardization
+        // （setState 会改它），不设防就会在同一个 tick 上重复计数、把 5 轮
+        // 上限变成 2–3 轮。
+        if (processedTickRef.current === tickSeq) return
+        processedTickRef.current = tickSeq
+        if (awaitingStandardization === null) return
+        if (hasGeneratingCapture) return
+        setAwaitingStandardization((current) => {
+          if (current === null) return null
+          const nextRounds = current.emptyRounds + 1
+          if (nextRounds >= 5) {
+            // 停止并给出明确提示：不能让 none 永久轮询
+            setPollNotice({
+              kind: 'warn',
+              text: '后台处理尚未开始，可稍后点「刷新」重试。',
+            })
+            return null
+          }
+          return { ...current, emptyRounds: nextRounds }
+        })
+      }, [tickSeq, awaitingStandardization, hasGeneratingCapture])
+
+      /**
+       * 每轮渲染后按需安排轮询。
+       *
+       * 依赖里只放 shouldPoll 与 tick 本身：其他状态变化不应该重置定时器
+       * （那会让 2 秒变成「每次渲染都重新计时」，永远等不到触发）。
+       */
+      React.useEffect(() => {
+        if (pollControllerRef.current === null) {
+          pollControllerRef.current = createStandardizationPollingController({
+            isActive: () => shouldPollRef.current,
+            onTick: () => pollTickRef.current(),
+            onError: (error) => {
+              if (!mountedRef.current) return
+              setPollNotice({ kind: 'warn', text: `后台刷新失败：${error.message}` })
+            },
+          })
+        }
+        // ref 让控制器的 isActive 读到最新值，而不必重建控制器
+        shouldPollRef.current = shouldPoll
+        pollTickRef.current = pollTick
+        // 已卸载就不再调度：dispose 之后 controller 会被置 null，若这时又跑一次
+        // 这个 effect（React 的清理顺序在极端情况下可能如此），新建的控制器
+        // 会重新挂一个定时器出来 —— 那是纯粹的泄漏。
+        if (!mountedRef.current) return
+        if (shouldPoll) pollControllerRef.current.request()
+        else pollControllerRef.current.stop()
+      }, [shouldPoll, pollTick])
+
+      // 卸载：先递增代际号（让在途 tick 作废），再 dispose 控制器
+      React.useEffect(() => {
+        return () => {
+          mountedRef.current = false
+          pollGenerationRef.current += 1
+          if (pollControllerRef.current !== null) pollControllerRef.current.dispose()
+          pollControllerRef.current = null
+        }
+      }, [])
+
       /**
        * 一次动作成功后要刷的三块数据。
        *
@@ -839,7 +1394,12 @@ window.__ModuleLoader__.load({
        * 用户看到互相矛盾的两个界面。
        */
       const refreshAfterGroup = React.useCallback(async () => {
-        await Promise.all([loadPending(), loadCandidates(pageQuery), loadGallery()])
+        // 顺序执行而不是 Promise.all：这三块都是「同一批状态的三个视图」，
+        // 并发只会同时占三条连接，而错题本的连接池上限只有 4。更重要的是
+        // 顺序执行让「失败在哪一块」在日志里可读（并发时三份错误交错）。
+        await loadPending()
+        await loadCandidates(pageQuery)
+        await loadGallery()
       }, [loadPending, loadCandidates, pageQuery, loadGallery])
 
       /** 搜索：把输入框的值提交成查询条件。 */
@@ -1135,8 +1695,19 @@ window.__ModuleLoader__.load({
         if (imported > 0 || duplicate > 0) {
           loadCaptures()
           loadPending()
+          loadGallery({ background: true })
+          // 刚导入成功的 Capture 在 Host 侧此刻通常还是 none（后台任务还没入库）。
+          // 用一个**短命的 UI 等待标记**驱动几次轮询，直到看见 generating 或超时。
+          // 注意：这不是 Host 状态，绝不写进 standardization.status。
+          setAwaitingStandardization({
+            batchId: Date.now(),
+            emptyRounds: 0,
+          })
+        } else {
+          // 全失败：没有任何东西需要在后台处理，不启动等待
+          setAwaitingStandardization(null)
         }
-      }, [selected, subjectCode, termCode, loadCaptures, loadPending])
+      }, [selected, subjectCode, termCode, loadCaptures, loadPending, loadGallery])
 
       /**
        * 只重试某一条失败的文件（把队列缩成那一条再跑一遍）。
@@ -1161,6 +1732,64 @@ window.__ModuleLoader__.load({
       }, [])
 
       const rows = health && health.ok ? Object.entries(health.rowCounts || {}) : []
+
+      // ---- 6B：查看器（页面内模态）-------------------------------------
+      //
+      // viewer 只存 {pageId, captureId}，不存 Capture 对象：刷新后对象会换新
+      // 引用，存对象就会拿着一张已经不在列表里的旧快照去渲染。
+      const openViewer = React.useCallback((pageId, captureId) => {
+        setViewer({ pageId, captureId })
+      }, [])
+
+      const closeViewer = React.useCallback(() => setViewer(null), [])
+
+      // 首次打开时才加载查看器 chunk：没人点「查看大图」就不该下载它。
+      // 加载失败给一条**可关闭**的提示，而不是让整页空白。
+      React.useEffect(() => {
+        if (viewer === null || ViewerComponent !== null) return
+        let cancelled = false
+        loadImageViewer()
+          .then(async (mod) => {
+            // 查看器依赖图片工具（chooseCaptureImage）：先确保工具就绪，
+            // 否则会因为拿到 undefined 而在渲染时才炸。
+            const utils = await loadImageUtils()
+            if (cancelled || !mountedRef.current) return
+            setViewerComponent(() =>
+              mod.createImageViewer(React, {
+                SafeImage,
+                chooseCaptureImage: utils.chooseCaptureImage,
+              }),
+            )
+          })
+          .catch((error) => {
+            if (cancelled || !mountedRef.current) return
+            setViewer(null)
+            setPollNotice({ kind: 'warn', text: `查看器加载失败：${error.message}` })
+          })
+        return () => {
+          cancelled = true
+        }
+      }, [viewer, ViewerComponent])
+
+      // 查看器数据来自**父级持有的最新详情**：只这一份，不额外发请求。
+      //
+      // pageId 为 null 时（图库里尚未归组的 Capture）没有「同页导航」，
+      // 列表就只有那一张 —— 绝不拿整个图库当同页列表（那会让「上一张/下一张」
+      // 跨 Capture 串图，正是本轮明令禁止的）。
+      const viewerDetail = viewer === null || viewer.pageId === null
+        ? null
+        : pageDetails[viewer.pageId] ?? null
+      const viewerCaptures = (() => {
+        if (viewer === null) return []
+        if (viewer.pageId !== null) {
+          return viewerDetail !== null && Array.isArray(viewerDetail.captures) ? viewerDetail.captures : []
+        }
+        const single = Array.isArray(captures) ? captures.find((item) => item.id === viewer.captureId) : null
+        return single === undefined || single === null ? [] : [single]
+      })()
+      // refreshKey 用详情对象本身做「数据变了」的信号（引用变化即刷新）。
+      // 不传递增数字是因为每次详情落库都会产生新对象，天然可用。
+      const viewerRefreshKey = viewerDetail
 
       // ---- 第 6 步：渲染用的派生值 ---------------------------------------
       // 选中项每次都从当前列表里重新找，不缓存对象：刷新后如果这张已经归组，
@@ -1579,8 +2208,19 @@ window.__ModuleLoader__.load({
             galleryItems.map((card) => h(PageGalleryCard, {
               key: card.page.id,
               card,
-              // 换首选后要刷新：封面可能变了，而封面来自列表数据
-              onChanged: loadGallery,
+              // 受控展开：状态在父级，轮询与查看器都能读到同一份详情
+              open: expandedPageIds.includes(card.page.id),
+              detail: pageDetails[card.page.id] ?? null,
+              detailError: pageDetailErrors[card.page.id] ?? null,
+              loadingDetail: pageDetailLoading[card.page.id] === true,
+              onToggle: togglePage,
+              onLoadDetail: loadDetail,
+              // 换首选后要刷新：封面可能变了，而封面来自列表数据 + 详情
+              onChanged: async () => {
+                await loadGallery()
+                await loadDetail(card.page.id, { background: true })
+              },
+              onOpenViewer: openViewer,
             })),
           ),
 
@@ -1609,7 +2249,7 @@ window.__ModuleLoader__.load({
               h(SafeImage, {
                 className: 'wb-tile-img',
                 errorClassName: 'wb-tile-img wb-img-missing',
-                src: item.originalUrl,
+                src: thumbnailUrlOf(item),
                 alt: item.originalFilename,
                 loading: 'lazy',
               }),
@@ -1619,7 +2259,20 @@ window.__ModuleLoader__.load({
                 h('span', { className: 'wb-tile-meta wb-mono' }, item.originalFilename),
                 h('span', { className: 'wb-tile-meta' },
                   `${item.width ?? '?'}×${item.height ?? '?'} · ${formatBytes(item.byteSize)}`),
+                // 注册状态徽标（registered/reserved…）与标准化徽标是两个维度，
+                // 各自渲染 —— 用一个覆盖另一个会让用户分不清「记录登记完了」
+                // 和「图处理好了」。
                 h('span', { className: 'wb-badge' }, item.status),
+                h('span', { className: standardizationBadge(item).className },
+                  standardizationBadge(item).text),
+                h('button', {
+                  type: 'button',
+                  className: 'wb-view-btn',
+                  // 图库卡片的查看器：用这张 Capture 自己的 id。
+                  // 它可能还没归页（pageId 为 null），此时不提供同页导航，
+                  // 但单张查看仍然可用。
+                  onClick: () => openViewer(item.pageId ?? null, item.id),
+                }, '查看'),
               ),
             )),
           ),
@@ -1691,6 +2344,27 @@ window.__ModuleLoader__.load({
 
           !health && !healthError && h('p', { className: 'wb-placeholder' }, '还没检查过。点上面的按钮试一下。'),
         ),
+
+        // 6B：后台轮询/加载的非阻塞提示（不覆盖任何已有内容）
+        pollNotice !== null && h('div', { className: 'wb-status' },
+          h('span', { className: pollNotice.kind === 'error' ? 'wb-err' : 'wb-warn' }, pollNotice.text),
+          h('button', {
+            type: 'button',
+            className: 'wb-btn wb-btn-sm',
+            style: { marginLeft: '8px' },
+            onClick: () => setPollNotice(null),
+          }, '知道了'),
+        ),
+
+        // 6B：查看器模态渲染在页面根级（不是卡片内部、也不是图片按钮里）。
+        // 同一时刻只有 viewer 一个状态，所以不可能同时开两个。
+        viewer !== null && ViewerComponent !== null && h(ViewerComponent, {
+          pageId: viewer.pageId,
+          captures: viewerCaptures,
+          initialCaptureId: viewer.captureId,
+          onClose: closeViewer,
+          refreshKey: viewerRefreshKey,
+        }),
 
         // 卡片 2：科目与学期字典
         h('section', { className: 'wb-card' },

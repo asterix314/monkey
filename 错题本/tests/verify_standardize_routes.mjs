@@ -220,7 +220,7 @@ async function boot() {
 }
 
 const fake = await boot()
-const { routes, provided, registered, duplicateAttempts } = fake
+const { routes, provided, registered, duplicateAttempts, disposers } = fake
 
 // ---------------------------------------------------------------------------
 // 断言
@@ -242,6 +242,41 @@ check(
   JSON.stringify(allPaths),
 )
 check('没有发生任何 duplicate route 尝试', duplicateAttempts.length === 0, JSON.stringify(duplicateAttempts))
+
+// ---- 6B：路由集合必须与 6A 完全一致（后台调度器不新增任何 HTTP 面）---------
+//
+// 这条断言是本轮的硬约束：自动触发必须走 Host 调度器，不能靠「前端多发一次
+// POST」实现。任何新增的 /wrongbook/* 路由都会在这里立刻暴露。
+{
+  const expected = new Set([
+    '/wrongbook/health',
+    '/wrongbook/dictionaries',
+    '/wrongbook/import',
+    '/wrongbook/captures',
+    '/wrongbook/originals',
+    '/wrongbook/pages',
+    '/wrongbook/pages/detail',
+    '/wrongbook/pages/attach',
+    '/wrongbook/pages/preferred',
+    '/wrongbook/standardize',
+    '/wrongbook/transforms',
+    '/wrongbook/assets',
+  ])
+  const actual = [...new Set(registered.map((entry) => entry.path))].sort()
+  check(
+    '路由路径集合与 6A 完全一致（没有新增任何 /wrongbook/* 路由）',
+    actual.length === expected.size && actual.every((path_) => expected.has(path_)),
+    JSON.stringify(actual),
+  )
+}
+
+// ---- 6B：调度器装配 ------------------------------------------------
+check(
+  'apply() 自动装配调度器并注册了 disposer（插件卸载时能被清理）',
+  disposers.length >= 3,
+  `disposers=${disposers.length}`,
+)
+
 check(
   '全部新增路由都是 kind:exact',
   registered
@@ -511,6 +546,36 @@ for (const routePath of ['/wrongbook/standardize', '/wrongbook/transforms', '/wr
     'JSON 响应带 charset=utf-8',
     String(out.state.headers['content-type'] ?? '').includes('charset=utf-8'),
     String(out.state.headers['content-type']),
+  )
+}
+
+// ---- 11. 卸载：执行全部 disposer 不得抛错（含调度器 dispose）----------
+//
+// 必须放在**最后**：disposer 会注销路由与 provide，提前执行会让后面的
+// 断言全部找不到路由。这也是「插件卸载不应该炸」的真实顺序。
+{
+  let disposeThrew = false
+  let disposeError = null
+  try {
+    for (const dispose of disposers) dispose()
+  } catch (error) {
+    disposeThrew = true
+    disposeError = error
+  }
+  check(
+    '执行全部 disposer 不抛错（含调度器 dispose）',
+    disposeThrew === false,
+    disposeError === null ? '' : String(disposeError && disposeError.message),
+  )
+  check(
+    'disposer 执行后路由已被注销',
+    routes.size === 0,
+    `routes=${routes.size}`,
+  )
+  check(
+    'disposer 执行后 provide 已撤销',
+    provided.has('wrongbook') === false,
+    JSON.stringify([...provided.keys()]),
   )
 }
 

@@ -137,7 +137,12 @@ export function createFileBackedPool({ dir, schema = 'app' }) {
     return out
   }
 
-  /** captureSelect 的投影：分类名由 original_path 的前两段 join 出来。 */
+  /**
+   * captureSelect 的投影：分类名由 original_path 的前两段 join 出来。
+   *
+   * 标准化列固定为 NULL（standardization.status 'none'）——这个池子只实现导入
+   * 状态机，没有 page_transforms / image_assets，不能假装某张照片已标准化。
+   */
   function project(row) {
     const [subjectDir, termDir] = String(row.original_path).split('/')
     const subject = Object.values(SUBJECTS).find((entry) => entry.directory_name === subjectDir)
@@ -159,6 +164,12 @@ export function createFileBackedPool({ dir, schema = 'app' }) {
       subject_display_name: subject ? subject.display_name : null,
       term_code: term ? term.code : null,
       term_display_name: term ? term.display_name : null,
+      transform_id: null,
+      transform_version: null,
+      standardization_status: null,
+      standardization_last_error: null,
+      standardized_asset: null,
+      thumbnail_asset: null,
     }
   }
 

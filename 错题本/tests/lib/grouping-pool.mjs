@@ -528,6 +528,9 @@ export function createGroupingPool({ captures = [], faults = {} } = {}) {
 
     // Capture 回读（captureSelect 模板）
     if (/split_part\(c\.original_path/i.test(text)) {
+      // 标准化列固定为 NULL（status 'none'）：这个池子不模拟 page_transforms /
+      // image_assets，不能声称任何一张照片「已标准化」——否则归组页的封面
+      // 断言会对着一个虚构的 ready 图通过。
       const project = (row) => {
         const [subjectDir, termDir] = String(row.original_path).split('/')
         const subject = SUBJECT_BY_DIR.get(subjectDir)
@@ -549,6 +552,12 @@ export function createGroupingPool({ captures = [], faults = {} } = {}) {
           subject_display_name: subject?.display_name ?? null,
           term_code: term?.code ?? null,
           term_display_name: term?.display_name ?? null,
+          transform_id: null,
+          transform_version: null,
+          standardization_status: null,
+          standardization_last_error: null,
+          standardized_asset: null,
+          thumbnail_asset: null,
         }
       }
       const all = [...committed.captures.values()]

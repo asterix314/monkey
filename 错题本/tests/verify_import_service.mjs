@@ -5,9 +5,12 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { Readable } from 'node:stream'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 // 用相对于本脚本的位置定位插件目录，避免把绝对路径写死进版本库
-const PLUGIN = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../plugin/wrongbook')
+// 必须用 fileURLToPath：URL.pathname 把中文目录百分号编码了，
+// 拼出来的路径在 readFile 里会 ENOENT。
+const PLUGIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../plugin/wrongbook')
 const { ImportService, ImportError } = await import(`${PLUGIN}/import-service.js`)
 const { ArchiveStore } = await import(`${PLUGIN}/archive-store.js`)
 
@@ -262,6 +265,267 @@ try {
   }
 } finally {
   await rm(root, { recursive: true, force: true })
+}
+
+// ---------- 6B：后台标准化调度器的挂接语义 ----------
+//
+// 这里不测调度器本身（verify_standardize_scheduler.mjs 覆盖），只测
+// ImportService 的**挂接点**：登记成功后必须恰好排一次、且排在事务外、
+// 且调度器的失败绝不能改变导入结果。
+{
+  const { readFile } = await import('node:fs/promises')
+  // 上一段的 finally 已经删掉了 root，这里必须自建临时目录（否则 makePng
+  // 会因为父目录不存在而失败，看起来像「调度器挂接坏了」，其实是测试环境问题）。
+  const schedRoot = await mkdtemp(path.join(tmpdir(), 'wb-verify-sched-'))
+  const png = await makePng(schedRoot, 'sched.png')
+  const buffer = png.buffer
+  const digest = png.digest
+
+  const captureId = 'aaaaaaaa-aaaa-4aaa-8aaa-0000000000c1'
+  const relativePath = `数学/一年级上/${digest.toString('hex')}.png`
+
+  /**
+   * 跑一次「导入成功」的完整流程，返回 { result, enqueues, pool, order }。
+   *
+   * order 记录「哪些 SQL 是在 enqueue 之前/之后发生的」，用来证明挂接点
+   * 在 withTransaction 的 COMMIT 之后（而不是事务体内部）。
+   */
+  async function runImport({ enqueueImpl } = {}) {
+    const order = []
+    const enqueues = []
+    const pool = makePool([
+      [/from app\.subjects/, () => {
+        order.push('sql:subject')
+        return { rowCount: 1, rows: [{ id: 'sub-1', code: 'math', directory_name: '数学' }] }
+      }],
+      [/from app\.terms/, () => {
+        order.push('sql:term')
+        return { rowCount: 1, rows: [{ id: 'term-1', code: 'g1t1', directory_name: '一年级上' }] }
+      }],
+      [/^insert into app\.captures/i, () => {
+        order.push('sql:reserve')
+        return { rowCount: 1, rows: [{ id: captureId, status: 'reserved' }] }
+      }],
+      [/^update app\.captures.*media_type/i, () => {
+        order.push('sql:markCopied')
+        return { rowCount: 1, rows: [] }
+      }],
+      [/split_part\(c\.original_path/i, () => {
+        order.push('sql:fetchById')
+        return {
+          rowCount: 1,
+          rows: [{
+            id: captureId,
+            sha256: digest.toString('hex'),
+            original_path: relativePath,
+            original_filename: 'sched.png',
+            media_type: 'image/png',
+            byte_size: buffer.length,
+            width: 40,
+            height: 30,
+            status: 'registered',
+            page_id: 'page-1',
+            last_error: null,
+            created_at: new Date(),
+            subject_code: 'math',
+            subject_display_name: '数学',
+            term_code: 'g1t1',
+            term_display_name: '一年级上',
+            transform_id: null,
+            transform_version: null,
+            standardization_status: null,
+            standardization_last_error: null,
+            standardized_asset: null,
+            thumbnail_asset: null,
+          }],
+        }
+      }],
+    ])
+    // 事务需要 connect：给一个最小替身（BEGIN/COMMIT 记账）
+    pool.connect = async () => {
+      const client = {
+        async query(sql) {
+          const normalized = String(sql).replace(/\s+/g, ' ').trim()
+          order.push(`tx:${normalized.slice(0, 12).toLowerCase()}`)
+          if (/^begin$/i.test(normalized) || /^commit$/i.test(normalized) || /^rollback$/i.test(normalized)) {
+            return { rowCount: 0, rows: [] }
+          }
+          if (/for update/i.test(normalized) && /from app\.captures/i.test(normalized)) {
+            return { rowCount: 1, rows: [{ id: captureId, status: 'copied', page_id: null }] }
+          }
+          if (/^insert into app\.documents/i.test(normalized)) {
+            return { rowCount: 1, rows: [{ id: 'doc-1' }] }
+          }
+          if (/^insert into app\.pages/i.test(normalized)) {
+            return { rowCount: 1, rows: [{ id: 'page-1' }] }
+          }
+          if (/^update app\.captures/i.test(normalized)) {
+            return { rowCount: 1, rows: [] }
+          }
+          if (/^update app\.pages/i.test(normalized)) {
+            return { rowCount: 1, rows: [] }
+          }
+          throw new Error(`事务 mock 未预期 SQL：${normalized.slice(0, 80)}`)
+        },
+        release() {},
+      }
+      return client
+    }
+
+    const svc = service(pool, schedRoot)
+    svc.setStandardizeScheduler({
+      enqueueCapture(captureIdentifier, options) {
+        order.push('enqueue')
+        enqueues.push({ captureIdentifier, options })
+        return enqueueImpl === undefined
+          ? Promise.resolve({ enqueued: true, reason: 'enqueued' })
+          : enqueueImpl(captureIdentifier, options)
+      },
+    })
+
+    const result = await svc.importOne({
+      subjectCode: 'math',
+      termCode: 'g1t1',
+      filename: 'sched.png',
+      stream: Readable.from([buffer]),
+    })
+    return { result, enqueues, order, svc }
+  }
+
+  {
+    const { result, enqueues, order } = await runImport()
+    check('6B：导入成功后恰好调用一次 enqueueCapture', enqueues.length === 1, JSON.stringify(enqueues))
+    check(
+      '6B：enqueueCapture 收到的是本张 Capture 的 id',
+      enqueues[0]?.captureIdentifier === captureId,
+      JSON.stringify(enqueues[0]),
+    )
+    check(
+      '6B：enqueueCapture 的 reason 是 import',
+      enqueues[0]?.options?.reason === 'import',
+      JSON.stringify(enqueues[0]?.options),
+    )
+    check('6B：导入结果仍是 imported（调度不改变 outcome）', result.outcome === 'imported', String(result.outcome))
+    // 挂接点必须在 fetchById（事务已提交）之后
+    const fetchIndex = order.indexOf('sql:fetchById')
+    const enqueueIndex = order.indexOf('enqueue')
+    check(
+      '6B：enqueue 发生在 fetchById 之后（即登记事务已提交）',
+      fetchIndex >= 0 && enqueueIndex > fetchIndex,
+      JSON.stringify(order),
+    )
+    check(
+      '6B：enqueue 发生在最后一个 tx: COMMIT 之后（不在事务体内）',
+      (() => {
+        const lastCommit = order.map((e, i) => (e === 'tx:commit' ? i : -1)).filter((i) => i >= 0).pop()
+        return lastCommit !== undefined && enqueueIndex > lastCommit
+      })(),
+      JSON.stringify(order),
+    )
+  }
+
+  {
+    // 调度器 reject：导入仍然成功，且不会变成 unhandled rejection
+    const { result, enqueues } = await runImport({
+      enqueueImpl: () => Promise.reject(new Error('调度器内部炸了')),
+    })
+    // 让挂上去的 .catch 跑完
+    await new Promise((resolve) => setImmediate(resolve))
+    check('6B：调度器 reject 不改变 imported 结果', result.outcome === 'imported', String(result.outcome))
+    check('6B：调度器确实被调用了（reject 不是没调用）', enqueues.length === 1, JSON.stringify(enqueues))
+  }
+
+  {
+    // 调度器同步抛错：同样不能让导入失败
+    const { result } = await runImport({
+      enqueueImpl: () => {
+        throw new Error('同步炸了')
+      },
+    })
+    check('6B：调度器同步抛错也不改变 imported 结果', result.outcome === 'imported', String(result.outcome))
+  }
+
+  {
+    // 没有挂调度器时：导入照常成功（不能因为缺 scheduler 就报错）
+    const order = []
+    const pool = makePool([
+      [/from app\.subjects/, () => ({ rowCount: 1, rows: [{ id: 'sub-1', code: 'math', directory_name: '数学' }] })],
+      [/from app\.terms/, () => ({ rowCount: 1, rows: [{ id: 'term-1', code: 'g1t1', directory_name: '一年级上' }] })],
+      [/^insert into app\.captures/i, () => ({ rowCount: 1, rows: [{ id: captureId, status: 'reserved' }] })],
+      [/^update app\.captures.*media_type/i, () => ({ rowCount: 1, rows: [] })],
+      [/split_part\(c\.original_path/i, () => ({
+        rowCount: 1,
+        rows: [{
+          id: captureId,
+          sha256: digest.toString('hex'),
+          original_path: relativePath,
+          original_filename: 'sched.png',
+          media_type: 'image/png',
+          byte_size: buffer.length,
+          width: 40,
+          height: 30,
+          status: 'registered',
+          page_id: 'page-1',
+          last_error: null,
+          created_at: new Date(),
+          subject_code: 'math',
+          subject_display_name: '数学',
+          term_code: 'g1t1',
+          term_display_name: '一年级上',
+          transform_id: null,
+          transform_version: null,
+          standardization_status: null,
+          standardization_last_error: null,
+          standardized_asset: null,
+          thumbnail_asset: null,
+        }],
+      })],
+    ])
+    pool.connect = async () => ({
+      async query(sql) {
+        const normalized = String(sql).replace(/\s+/g, ' ').trim()
+        if (/^(begin|commit|rollback)$/i.test(normalized)) return { rowCount: 0, rows: [] }
+        if (/for update/i.test(normalized)) return { rowCount: 1, rows: [{ id: captureId, status: 'copied', page_id: null }] }
+        if (/^insert into app\.documents/i.test(normalized)) return { rowCount: 1, rows: [{ id: 'doc-1' }] }
+        if (/^insert into app\.pages/i.test(normalized)) return { rowCount: 1, rows: [{ id: 'page-1' }] }
+        if (/^update app\.captures/i.test(normalized)) return { rowCount: 1, rows: [] }
+        if (/^update app\.pages/i.test(normalized)) return { rowCount: 1, rows: [] }
+        throw new Error(`事务 mock 未预期 SQL：${normalized.slice(0, 80)}`)
+      },
+      release() {},
+    })
+    const svc = service(pool, schedRoot)
+    void order
+    let caught = null
+    let result = null
+    try {
+      result = await svc.importOne({
+        subjectCode: 'math', termCode: 'g1t1', filename: 'sched.png', stream: Readable.from([buffer]),
+      })
+    } catch (error) {
+      caught = error
+    }
+    check('6B：没有 scheduler 时导入仍然成功', caught === null && result?.outcome === 'imported', String(caught ?? result?.outcome))
+  }
+
+  {
+    // 静态契约：importOne / resolveExisting 里**没有**直接调用 startStandardize
+    const source = await readFile(path.join(PLUGIN, 'import-service.js'), 'utf8')
+    // 只认**调用语法**（`startStandardize(`），不认注释里提到它：
+    // 注释解释「为什么不能在这里调」是应该保留的文档。
+    check(
+      '6B：ImportService 不直接调用 startStandardize（触发必须走 Host 调度器）',
+      !/startStandardize\s*\(/.test(source),
+      '发现 startStandardize 调用',
+    )
+    check(
+      '6B：ImportService 的挂接只通过 scheduleStandardization 一个入口',
+      (source.match(/scheduleStandardization\(/g) ?? []).length >= 4,
+      String((source.match(/scheduleStandardization\(/g) ?? []).length),
+    )
+  }
+
+  await rm(schedRoot, { recursive: true, force: true })
 }
 
 const failed = results.filter((r) => !r.ok)

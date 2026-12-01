@@ -507,7 +507,15 @@ export function createStrictMock({ seed = [], faults = {} } = {}) {
     })
   }
 
-  /** captureSelect 的投影：分类名由 original_path 前两段 join 出来（左连接语义）。 */
+  /**
+   * captureSelect 的投影：分类名由 original_path 前两段 join 出来（左连接语义）。
+   *
+   * 标准化列一律投影成 NULL（= standardization.status 'none'）：这个 mock 只
+   * 模拟导入状态机，**没有** page_transforms / image_assets 两张表，因此它
+   * 没有任何依据声称某张照片「已标准化」。这里刻意不用「全部 ready」的默认值
+   * ——那会让「封面跨 Capture 串图」这类缺陷在测试里隐形（所有 Capture 都
+   * 有自己的 ready 图，串了也看不出来）。
+   */
   function project(row) {
     const [subjectDir, termDir] = String(row.original_path).split('/')
     const subject = SUBJECT_BY_DIR.get(subjectDir)
@@ -529,6 +537,12 @@ export function createStrictMock({ seed = [], faults = {} } = {}) {
       subject_display_name: subject ? subject.display_name : null,
       term_code: term ? term.code : null,
       term_display_name: term ? term.display_name : null,
+      transform_id: null,
+      transform_version: null,
+      standardization_status: null,
+      standardization_last_error: null,
+      standardized_asset: null,
+      thumbnail_asset: null,
     }
   }
 
