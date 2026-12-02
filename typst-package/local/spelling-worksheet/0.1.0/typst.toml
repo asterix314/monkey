@@ -1,0 +1,12 @@
+[package]
+name = "spelling-worksheet"
+version = "0.1.0"
+entrypoint = "lib.typ"
+authors = ["Think"]
+license = "MIT"
+description = "A4 four-line spelling and tracing worksheet for early English learners, with rotated Chinese glosses."
+compiler = "0.15.0"
+
+[template]
+path = "template"
+entrypoint = "main.typ"

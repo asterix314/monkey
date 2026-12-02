@@ -34,5 +34,5 @@
 #注音[我 中 华 少 年 勇 敢 不 后 退][wo3 zho1ng hua2 sha4o nia2n yo3ng ga3n bu2 ho4u tui4]。\
 #注音[有 智 慧][yo3u zhi4 hui4]，#注音[有 担 当][yo3u da1n da1ng]，#注音[展 腾 飞][zha3n te2ng fei1]。\
 #注音[努 力 学 文 化][nu3 li4 xue2 we2n hua4]，#注音[长 大 建 设 大 中 华][zha3ng da4 jia4n she4 da4 zho1ng hua2]。\
-#注音[勇 往 直 前 自 信 地 创 造 明 天][yo3ng wa3ng zhi2 qia2n zi4 xi4n de chua4ng zao4 mi2ng tia1n]。
+#注音[勇 往 直 前 自 信 地 创 造 明 天][yo3ng wa3ng zhi2 qia2n zi4 xi4n de chua4ng za4o mi2ng tia1n]。
 ]
