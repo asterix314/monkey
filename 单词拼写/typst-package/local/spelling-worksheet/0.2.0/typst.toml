@@ -1,0 +1,8 @@
+[package]
+name = "spelling-worksheet"
+version = "0.2.0"
+entrypoint = "lib.typ"
+authors = ["Think"]
+license = "MIT"
+description = "A4 four-line spelling and tracing worksheet as a show rule: headings become levels, one line per word."
+compiler = "0.15.0"
