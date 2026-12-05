@@ -1,0 +1,8 @@
+[package]
+name = "spelling-worksheet"
+version = "0.3.0"
+entrypoint = "lib.typ"
+authors = ["Think"]
+license = "MIT"
+description = "A4 four-line spelling and tracing worksheet as a show rule: headings or a TOML data file drive the levels."
+compiler = "0.15.0"
